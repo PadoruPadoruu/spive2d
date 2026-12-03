@@ -57,6 +57,10 @@ export class BaseRenderer {
   async setAnimation(value) {
   }
 
+  async setAnimations(values) {
+    await this.setAnimation(values[0] || '');
+  }
+
   async triggerInteraction(hitAreaName = '') {
   }
 

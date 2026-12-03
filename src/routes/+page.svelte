@@ -581,7 +581,23 @@
 
   function handleAnimationChange(value) {
     const renderer = getRenderer();
+    if (sidebar?.isMultiAnimationEnabled() && renderer?.setAnimations) {
+      handleAnimationsChange(sidebar.getSelectedAnimations());
+      return;
+    }
     renderer?.setAnimation(value);
+    if (appState.animation.paused) {
+      animController?.resetProgress();
+      requestAnimationFrame(() => {
+        renderer?.seekAnimation(0);
+      });
+    }
+    sidebar?.refreshProperties();
+  }
+
+  function handleAnimationsChange(values) {
+    const renderer = getRenderer();
+    renderer?.setAnimations?.(values);
     if (appState.animation.paused) {
       animController?.resetProgress();
       requestAnimationFrame(() => {
@@ -843,6 +859,7 @@
     bind:this={sidebar}
     onSceneChange={handleSceneChange}
     onAnimationChange={handleAnimationChange}
+    onAnimationsChange={handleAnimationsChange}
     onExpressionChange={handleExpressionChange}
     onSettingsClick={() => dialogOpen = true}
     onSceneGridClick={() => sceneGridOpen = true}

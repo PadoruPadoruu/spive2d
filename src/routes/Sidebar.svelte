@@ -7,8 +7,9 @@
   import { scrollAssist } from '#lib/scrollAssist.js';
   import { sceneIconPath } from '#lib/sceneIcons.js';
   import HoverSelect from '#lib/HoverSelect.svelte';
+  import { getRendererType } from '#lib/renderer/createRenderer.js';
 
-  let { onSceneChange, onAnimationChange, onExpressionChange, onSettingsClick, onSceneGridClick } = $props();
+  let { onSceneChange, onAnimationChange, onAnimationsChange, onExpressionChange, onSettingsClick, onSceneGridClick } = $props();
   let filterText = $state('');
   let sceneFilterFocused = $state(false);
   const ALPHA_MODES = [
@@ -46,6 +47,9 @@
   let propertyCategories = $state([]);
   let selectedAnimation = $state('');
   let lastSelectedAnimation = $state('');
+  let multiAnimationEnabled = $state(false);
+  let selectedAnimations = $state([]);
+  let lastSelectedAnimations = $state([]);
   let selectedExpression = $state('');
   let propertyScrollEl;
   let checkboxDragging = false;
@@ -57,6 +61,9 @@
   const animationOptions = $derived(animations.map((anim) => ({ value: anim.value, label: anim.name })));
   const animationValue = $derived(selectedAnimation === '' ? lastSelectedAnimation : selectedAnimation);
   const expressionOptions = $derived((expressions ?? []).map((expr) => ({ value: expr.value, label: expr.name })));
+  const isSpineModel = $derived(scenes[appState.directories.selectedScene]
+    ? getRendererType(scenes[appState.directories.selectedScene]) === 'spine'
+    : false);
 
   export function setSidebarVisible(visible) {
     sidebarVisible = visible;
@@ -116,6 +123,18 @@
     if (value !== '') {
       lastSelectedAnimation = value;
     }
+    if (multiAnimationEnabled) {
+      selectedAnimations = value === '' ? [] : [value];
+      if (value !== '') lastSelectedAnimations = [value];
+    }
+  }
+
+  export function isMultiAnimationEnabled() {
+    return multiAnimationEnabled;
+  }
+
+  export function getSelectedAnimations() {
+    return selectedAnimations;
   }
 
   export function navigateAnimation(delta) {
@@ -130,7 +149,13 @@
       if (selectedAnimation !== '') {
         lastSelectedAnimation = selectedAnimation;
       }
-      onAnimationChange(selectedAnimation);
+      if (multiAnimationEnabled) {
+        selectedAnimations = selectedAnimation === '' ? [] : [selectedAnimation];
+        lastSelectedAnimations = selectedAnimations;
+        onAnimationsChange(selectedAnimations);
+      } else {
+        onAnimationChange(selectedAnimation);
+      }
     } else if (expressions && expressions.length > 1) {
       const currentIndex = expressions.findIndex(e => e.value === selectedExpression);
       const newIndex = (currentIndex + delta + expressions.length) % expressions.length;
@@ -169,6 +194,34 @@
     selectedAnimation = value;
     if (value !== '') lastSelectedAnimation = value;
     onAnimationChange(value);
+  }
+
+  function handleMultiAnimationToggle(event) {
+    multiAnimationEnabled = event.target.checked;
+    if (multiAnimationEnabled) {
+      const initial = selectedAnimation || lastSelectedAnimation || animations[0]?.value || '';
+      selectedAnimations = initial ? [initial] : [];
+      if (selectedAnimations.length) lastSelectedAnimations = [...selectedAnimations];
+      onAnimationsChange(selectedAnimations);
+    } else {
+      selectedAnimation = selectedAnimations[0] || lastSelectedAnimations[0] || '';
+      if (selectedAnimation) lastSelectedAnimation = selectedAnimation;
+      onAnimationChange(selectedAnimation);
+    }
+  }
+
+  function handleMultiAnimationChange(value, checked) {
+    selectedAnimations = checked
+      ? [...selectedAnimations, value]
+      : selectedAnimations.filter(animation => animation !== value);
+    if (selectedAnimations.length > 0) {
+      lastSelectedAnimations = [...selectedAnimations];
+      selectedAnimation = selectedAnimations[0];
+      lastSelectedAnimation = selectedAnimation;
+    } else {
+      selectedAnimation = '';
+    }
+    onAnimationsChange(selectedAnimations);
   }
 
   function selectExpression(value) {
@@ -216,6 +269,22 @@
   }
 
   function handleResetAnimation() {
+    if (multiAnimationEnabled) {
+      if (selectedAnimations.length > 0) {
+        lastSelectedAnimations = [...selectedAnimations];
+        selectedAnimations = [];
+        selectedAnimation = '';
+      } else {
+        selectedAnimations = lastSelectedAnimations.filter(value => animations.some(anim => anim.value === value));
+        if (selectedAnimations.length === 0) {
+          const fallback = lastSelectedAnimation || animations[0]?.value || '';
+          selectedAnimations = fallback ? [fallback] : [];
+        }
+        selectedAnimation = selectedAnimations[0] || '';
+      }
+      onAnimationsChange(selectedAnimations);
+      return;
+    }
     if (selectedAnimation !== '') {
       lastSelectedAnimation = selectedAnimation;
       selectedAnimation = '';
@@ -460,7 +529,7 @@
     <HoverSelect id="sceneSelector" value={String(appState.directories.selectedScene)}
                  options={sceneOptions}
                  onchange={selectScene}
-                 companion={{ options: animationOptions, value: animationValue, onchange: selectAnimation }} />
+                 companion={multiAnimationEnabled ? undefined : { options: animationOptions, value: animationValue, onchange: selectAnimation }} />
     <button id="sceneGridBtn" onclick={onSceneGridClick} title={t('sceneThumbnails')} disabled={scenes.length === 0}>
       <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="16" height="16" fill="currentColor">
         <path d="M4 11h5V5H4v6zm0 7h5v-6H4v6zm6 0h5v-6h-5v6zm6 0h5v-6h-5v6zm-6-7h5V5h-5v6zm6-6v6h5V5h-5z"/>
@@ -472,6 +541,18 @@
       </svg>
     </button>
   </div>
+
+  {#if multiAnimationEnabled}
+    <div class="multi-animation-list" aria-label={t('multiAnimationOptions')}>
+      {#each animations as anim (anim.value)}
+        <label>
+          <input type="checkbox" checked={selectedAnimations.includes(anim.value)}
+                 onchange={(event) => handleMultiAnimationChange(anim.value, event.currentTarget.checked)} />
+          <span>{anim.name}</span>
+        </label>
+      {/each}
+    </div>
+  {/if}
 
   {#if expressions}
     <HoverSelect id="expressionSelector" value={selectedExpression}
@@ -502,6 +583,12 @@
           </label>
         {/each}
       </div>
+      {#if isSpineModel && propertyCategories.includes('attachments')}
+        <label class="multi-animation-toggle" title={t('multiAnimationHint')}>
+          <input type="checkbox" checked={multiAnimationEnabled} onchange={handleMultiAnimationToggle} />
+          <span>{t('multiAnimation')}</span>
+        </label>
+      {/if}
       {#if appState.propertyCategory !== 'skins'}
         <button id="resetOverridesBtn" onclick={handleResetOverrides} title={t('resetState')}>
           <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="16" height="16" fill="currentColor">
@@ -772,6 +859,47 @@
     display: flex;
     align-items: center;
     gap: 8px;
+  }
+
+  .multi-animation-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    white-space: nowrap;
+    cursor: pointer;
+    user-select: none;
+  }
+
+  .multi-animation-toggle input {
+    margin: 0;
+    cursor: pointer;
+  }
+
+  .multi-animation-list {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    max-height: 150px;
+    overflow-y: auto;
+    padding: 6px 8px;
+    border: var(--border-color);
+    border-radius: 6px;
+    background: var(--sidebar-color);
+  }
+
+  .multi-animation-list label {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    cursor: pointer;
+    user-select: none;
+  }
+
+  .multi-animation-list span {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
   .property-categories {

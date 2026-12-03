@@ -1853,21 +1853,33 @@ export class SpineRendererBase extends BaseRenderer {
   }
 
   async setAnimation(value) {
+    await this.setAnimations(value === '' ? [] : [value]);
+  }
+
+  async setAnimations(values) {
     this._resetParameterInfluence();
-    if (value === '') {
-      for (const key in this._skeletons) {
-        const entry = this._skeletons[key];
-        entry.state.clearTracks();
+    const animations = [...new Set(values.filter(value => typeof value === 'string' && value !== ''))];
+    for (const key in this._skeletons) {
+      const entry = this._skeletons[key];
+      entry.state.clearTracks();
+      if (animations.length === 0) {
         setToSetupPose(entry.skeleton);
         entry.state.apply(entry.skeleton);
         entry.skeleton.updateWorldTransform(2);
-      }
-      return;
-    }
-    for (const key in this._skeletons) {
-      const entry = this._skeletons[key];
-      if (entry.skeleton.data.findAnimation(value)) {
-        entry.state.setAnimation(0, value, true);
+      } else {
+        let hasAnimation = false;
+        let trackIndex = 0;
+        animations.forEach(value => {
+          if (entry.skeleton.data.findAnimation(value)) {
+            entry.state.setAnimation(trackIndex++, value, true);
+            hasAnimation = true;
+          }
+        });
+        if (!hasAnimation) {
+          setToSetupPose(entry.skeleton);
+          entry.state.apply(entry.skeleton);
+          entry.skeleton.updateWorldTransform(2);
+        }
       }
     }
   }
@@ -2594,14 +2606,16 @@ export class SpineRendererBase extends BaseRenderer {
   }
 
   seekAnimation(progress) {
+    const duration = this.getAnimationDuration();
     for (const key in this._skeletons) {
       const { skeleton, state } = this._skeletons[key];
-      const entry = state.tracks[0];
-      if (entry) {
-        entry.trackTime = entry.animation.duration * progress;
+      for (const entry of state.tracks) {
+        if (entry) entry.trackTime = duration * progress;
+      }
+      if (state.tracks.some(Boolean)) {
         state.apply(skeleton);
         this._applyParameterOverrides(key);
-        if (typeof skeleton.time === 'number') skeleton.time = entry.trackTime;
+        if (typeof skeleton.time === 'number') skeleton.time = duration * progress;
         skeleton.updateWorldTransform(2);
       }
     }
