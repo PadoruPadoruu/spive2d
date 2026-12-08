@@ -9,6 +9,7 @@
       "preview": "vite preview",
       "check": "svelte-kit sync && svelte-check --tsconfig ./jsconfig.json --tsgo",
       "check:watch": "svelte-kit sync && svelte-check --tsconfig ./jsconfig.json --tsgo --watch",
+      "test": "bun test",
       "tauri": "tauri",
       "update": "bun update --latest && bun add -d typescript@~6.0.3"
    },
