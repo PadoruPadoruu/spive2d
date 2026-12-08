@@ -30,6 +30,7 @@
   import { getCurrentWindow } from '@tauri-apps/api/window';
   import { toggleFullscreen, exitFullscreen } from '#lib/windowManager.js';
   import { openExportDirectory } from '#lib/fileManager.js';
+  import { logError } from '#lib/errorLogger.js';
 
   if (typeof window !== 'undefined') {
     window.__TAURI__ = window.__TAURI__ || {};
@@ -122,6 +123,18 @@
 
   onMount(() => {
     initBackground();
+    const handleGlobalError = (event) => {
+      logError('Global', 'windowError', event.error || event.message || 'Unhandled window error', {
+        filename: event.filename,
+        lineno: event.lineno,
+        colno: event.colno,
+      });
+    };
+    const handleUnhandledRejection = (event) => {
+      logError('Global', 'unhandledRejection', event.reason || 'Unhandled promise rejection');
+    };
+    window.addEventListener('error', handleGlobalError);
+    window.addEventListener('unhandledrejection', handleUnhandledRejection);
     window.addEventListener('pointerdown', handleCoordinateProbePointerDown, true);
     window.addEventListener('pointermove', handleCoordinateProbePointerMove, true);
     window.addEventListener('pointerup', handleCoordinateProbePointerUp, true);
@@ -146,6 +159,8 @@
       processPath(event.payload.paths);
     });
     return async () => {
+      window.removeEventListener('error', handleGlobalError);
+      window.removeEventListener('unhandledrejection', handleUnhandledRejection);
       window.removeEventListener('pointerdown', handleCoordinateProbePointerDown, true);
       window.removeEventListener('pointermove', handleCoordinateProbePointerMove, true);
       window.removeEventListener('pointerup', handleCoordinateProbePointerUp, true);
@@ -214,8 +229,8 @@
             unityRes = await invoke('handle_urls', { urls: paths, mergeSequential: appState.mergeSequential, skipUnity: appState.skipUnity });
           }
         } catch (e) {
-          console.error(e);
-          showNotification(e.message || String(e), 'error');
+          logError('Page', 'processPathUrl', e, { inputPath });
+          showNotification(e?.message || String(e), 'error');
           appState.initialized = wasInitialized;
           return;
         } finally {
@@ -319,7 +334,7 @@
       appState.initialized = true;
       dialogOpen = false;
     } catch (error) {
-      console.error('Error handling dropped path:', error);
+      logError('Page', 'processPath', error, { paths });
       appState.initialized = wasInitialized;
       const errMsg = typeof error === 'string' ? error : (error?.message || String(error));
       if (errMsg.startsWith('HTTP ')) {
@@ -394,7 +409,7 @@
       try {
         await renderer.load(sceneDir(selectedDir, fileNames), fileNames, { detectAlpha });
       } catch (e) {
-        console.error(e);
+        logError('Page', 'initModelLoad', e, { selectedDir, scene: fileNames?.name });
         loadingRenderers = loadingRenderers.filter(r => r !== renderer);
         return;
       }
@@ -580,31 +595,68 @@
   }
 
   function handleAnimationChange(value) {
-    const renderer = getRenderer();
-    if (sidebar?.isMultiAnimationEnabled() && renderer?.setAnimations) {
-      handleAnimationsChange(sidebar.getSelectedAnimations());
-      return;
+    try {
+      const renderer = getRenderer();
+      if (sidebar?.isMultiAnimationEnabled() && renderer?.setMultiAnimations) {
+        handleMultiAnimationsChange(sidebar.getSelectedMultiAnimations(), {
+          enabled: true,
+          layout: sidebar.getMultiAnimationLayout(),
+        });
+        return;
+      }
+      renderer?.setAnimation(value);
+      if (sidebar?.isFaceSyncEnabled() && renderer?.setFaceSyncAnimations) {
+        renderer.setFaceSyncAnimations(sidebar.getSelectedFaceSyncAnimations());
+      }
+      if (appState.animation.paused) {
+        animController?.resetProgress();
+        requestAnimationFrame(() => {
+          renderer?.seekAnimation(0);
+        });
+      }
+      sidebar?.refreshProperties();
+    } catch (err) {
+      logError('Page', 'handleAnimationChange', err, { value });
     }
-    renderer?.setAnimation(value);
-    if (appState.animation.paused) {
-      animController?.resetProgress();
-      requestAnimationFrame(() => {
-        renderer?.seekAnimation(0);
-      });
-    }
-    sidebar?.refreshProperties();
   }
 
-  function handleAnimationsChange(values) {
-    const renderer = getRenderer();
-    renderer?.setAnimations?.(values);
-    if (appState.animation.paused) {
-      animController?.resetProgress();
-      requestAnimationFrame(() => {
-        renderer?.seekAnimation(0);
-      });
+  function handleFaceSyncChange(values) {
+    try {
+      const renderer = getRenderer();
+      renderer?.setFaceSyncAnimations?.(values);
+      if (appState.animation.paused) {
+        requestAnimationFrame(() => {
+          renderer?.seekAnimation(appState.animation.seekProgress || 0);
+        });
+      }
+      sidebar?.refreshProperties();
+    } catch (err) {
+      logError('Page', 'handleFaceSyncChange', err, { values });
     }
-    sidebar?.refreshProperties();
+  }
+
+  function handleMultiAnimationsChange(values, options = {}) {
+    try {
+      const renderer = getRenderer();
+      renderer?.setMultiAnimations?.(values, options);
+      if (appState.animation.paused) {
+        requestAnimationFrame(() => {
+          renderer?.seekAnimation(appState.animation.seekProgress || 0);
+        });
+      }
+      sidebar?.refreshProperties();
+    } catch (err) {
+      logError('Page', 'handleMultiAnimationsChange', err, { values, options });
+    }
+  }
+
+  function handleMultiAnimationLayoutChange(mode) {
+    try {
+      const renderer = getRenderer();
+      renderer?.setMultiAnimationLayout?.(mode);
+    } catch (err) {
+      logError('Page', 'handleMultiAnimationLayoutChange', err, { mode });
+    }
   }
 
   function handleExpressionChange(value) {
@@ -809,7 +861,7 @@
     try {
       await mkdir(targetDir, { recursive: true });
     } catch (err) {
-      console.error('Failed to create export directory:', err);
+      logError('Page', 'createExportDirectory', err, { targetDir });
     }
     const exprValue = sidebar?.getSelectedExpression?.() || '';
     exportImageSequence(targetDir, sceneText, animText, animValue, exprValue);
@@ -859,7 +911,9 @@
     bind:this={sidebar}
     onSceneChange={handleSceneChange}
     onAnimationChange={handleAnimationChange}
-    onAnimationsChange={handleAnimationsChange}
+    onFaceSyncChange={handleFaceSyncChange}
+    onMultiAnimationsChange={handleMultiAnimationsChange}
+    onMultiAnimationLayoutChange={handleMultiAnimationLayoutChange}
     onExpressionChange={handleExpressionChange}
     onSettingsClick={() => dialogOpen = true}
     onSceneGridClick={() => sceneGridOpen = true}

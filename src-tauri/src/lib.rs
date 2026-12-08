@@ -1382,6 +1382,33 @@ fn append_to_list(
     Ok(())
 }
 
+const ERROR_LOG_FILE: &str = "spive2d_errors.log";
+const ERROR_LOG_MAX_BYTES: u64 = 2 * 1024 * 1024;
+
+#[tauri::command]
+fn append_error_log(app_handle: AppHandle, entry: String) -> Result<(), String> {
+    let log_dir = app_handle
+        .path()
+        .app_log_dir()
+        .or_else(|_| app_handle.path().app_config_dir())
+        .map_err(|e| e.to_string())?;
+    fs::create_dir_all(&log_dir).map_err(|e| e.to_string())?;
+    let file_path = log_dir.join(ERROR_LOG_FILE);
+    if let Ok(metadata) = fs::metadata(&file_path) {
+        if metadata.len() >= ERROR_LOG_MAX_BYTES {
+            let rotated = log_dir.join(format!("{}.old", ERROR_LOG_FILE));
+            let _ = fs::rename(&file_path, &rotated);
+        }
+    }
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(file_path)
+        .map_err(|e| e.to_string())?;
+    writeln!(file, "{}", entry).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 fn fetch_url_bytes_blocking(url: String) -> Result<tauri::ipc::Response, String> {
     let output = curl_command(&url)
         .output()
@@ -2435,6 +2462,7 @@ pub fn run() {
             handle_dropped_paths,
             handle_urls,
             append_to_list,
+            append_error_log,
             get_export_dir,
             open_export_dir,
             fetch_url_bytes,

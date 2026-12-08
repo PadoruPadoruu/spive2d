@@ -1,6 +1,7 @@
 import { BaseRenderer } from './BaseRenderer.js';
 import { convertFileSrc } from '@tauri-apps/api/core';
 import { showNotification } from '../notificationStore.svelte.js';
+import { logError } from '../errorLogger.js';
 
 export class LayeredSpriteRenderer extends BaseRenderer {
   constructor(isExport = false) {
@@ -77,8 +78,8 @@ export class LayeredSpriteRenderer extends BaseRenderer {
         this.canvas.style.opacity = '1';
       });
     } catch (err) {
-      showNotification("LayeredSpriteRenderer Error: " + (err.message || err), 'error');
-      console.error(err);
+      logError('LayeredSpriteRenderer', 'load', err, { dirName, scene: scene?.name });
+      showNotification("LayeredSpriteRenderer Error: " + (err?.message || err), 'error');
     }
   }
 
@@ -172,7 +173,7 @@ export class LayeredSpriteRenderer extends BaseRenderer {
         try {
           await this.getTexture(texName, this.metaDir);
         } catch (err) {
-          console.error("Failed to load expression texture:", err);
+          logError('LayeredSpriteRenderer', 'setExpression', err, { texName, faceKey: this.currentFaceKey });
         }
       }
     }

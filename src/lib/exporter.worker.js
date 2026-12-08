@@ -398,6 +398,11 @@ class WorkerSpineRenderer extends SpineRendererBase {
     this._currentDuration = this.getAnimationDuration();
   }
 
+  applySyncState(state) {
+    super.applySyncState(state);
+    this._currentDuration = this.getAnimationDuration();
+  }
+
   setTransform(scale, x, y, rotation, ignoreTransform, contentWidth, contentHeight, screenBaseScale) {
     this.ignoreTransform = ignoreTransform;
     this.contentWidth = contentWidth;

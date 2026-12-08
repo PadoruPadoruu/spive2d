@@ -2,6 +2,7 @@
   import { onMount } from 'svelte';
   import { appState } from '#lib/appState.svelte.js';
   import { getRenderer } from '#lib/rendererStore.svelte.js';
+  import { logWarn } from '#lib/errorLogger.js';
 
   const STROKE_COLOR = '#ff5a8a';
   const FILL_COLOR = 'rgba(255, 90, 138, 0.15)';
@@ -88,7 +89,7 @@
     try {
       areas = renderer.getHitAreas() ?? [];
     } catch (e) {
-      console.warn('[hitAreas]', e);
+      logWarn('HitAreaOverlay', 'paint', e, {}, { dedupeMs: 3000 });
     }
     const dpr = window.devicePixelRatio || 1;
     const width = Math.max(1, Math.round(window.innerWidth * dpr));

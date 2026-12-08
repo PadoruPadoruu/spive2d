@@ -2,6 +2,7 @@ import { SpineRendererBase } from './SpineRendererBase.js';
 import { SpineVersionManager } from './SpineVersionManager.js';
 import { installWorkerTextureLoader } from './workerTextureLoader.js';
 import { showNotification } from '../notificationStore.svelte.js';
+import { logError } from '../errorLogger.js';
 
 export class SpineRenderer extends SpineRendererBase {
   #requestId = undefined;
@@ -22,58 +23,67 @@ export class SpineRenderer extends SpineRendererBase {
   }
 
   async load(dirName, scene, options = {}) {
-    const reuseContext = typeof options === 'boolean' ? false : !!options?.reuseContext;
-    if (reuseContext && this._ctx) {
-      this.#cancelRenderLoop();
-      this._releaseScene();
-    } else {
-      this.dispose();
+    try {
+      const reuseContext = typeof options === 'boolean' ? false : !!options?.reuseContext;
+      if (reuseContext && this._ctx) {
+        this.#cancelRenderLoop();
+        this._releaseScene();
+      } else {
+        this.dispose();
+      }
+      this.#isPreload = typeof options === 'boolean' ? false : !!options?.isPreload;
+      this._thumbnail = typeof options === 'boolean' ? false : !!options?.thumbnail;
+      this._canvas.style.display = this.#isPreload ? 'none' : 'block';
+      await SpineVersionManager.init();
+      this.#throwIfAborted();
+      const { version, isJson, path, data } = await SpineVersionManager.detectVersion(dirName, scene);
+      this.#throwIfAborted();
+      const spine = SpineVersionManager.getLib(version);
+      if (!spine) {
+        const msg = `Spine library for version ${version} not loaded.`;
+        const err = new Error(msg);
+        logError('SpineRenderer', 'load', err, { dirName, scene: scene?.name, version });
+        showNotification(msg, 'error');
+        throw err;
+      }
+      if (this._ctx && this._spine !== spine) this.dispose();
+      this._spine = spine;
+      this.spineVersion = version;
+      this._prefetched = { path, data };
+      const canvasSize = typeof options === 'boolean' ? undefined : options?.canvasSize;
+      if (canvasSize) {
+        this._canvas.width = canvasSize;
+        this._canvas.height = canvasSize;
+      } else {
+        const dpr = window.devicePixelRatio || 1;
+        this._canvas.width = Math.round(window.innerWidth * dpr);
+        this._canvas.height = Math.round(window.innerHeight * dpr);
+        this._canvas.style.width = `${window.innerWidth}px`;
+        this._canvas.style.height = `${window.innerHeight}px`;
+      }
+      if (this._ctx) {
+        this._setAlphaMode(this._alphaMode);
+        const gl = this._ctx.gl;
+        gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, this._effectiveAlphaMode === 'unpack');
+      } else {
+        await this.initCtx(this._alphaMode);
+      }
+      this.#throwIfAborted();
+      this._detectAlphaOnLoad = typeof options === 'boolean' ? options : !!options?.detectAlpha;
+      await this.loadAssets(dirName, scene, isJson);
+      await this._waitForAssets();
+      this.#throwIfAborted();
+      if (typeof options === 'object' && 'onAssetsReady' in options && typeof options.onAssetsReady === 'function') {
+        options.onAssetsReady();
+      }
+      await this.processLoadedAssets();
+      this.#throwIfAborted();
+    } catch (err) {
+      if (err?.message !== 'Load aborted') {
+        logError('SpineRenderer', 'load', err, { dirName, scene: scene?.name });
+      }
+      throw err;
     }
-    this.#isPreload = typeof options === 'boolean' ? false : !!options?.isPreload;
-    this._thumbnail = typeof options === 'boolean' ? false : !!options?.thumbnail;
-    this._canvas.style.display = this.#isPreload ? 'none' : 'block';
-    await SpineVersionManager.init();
-    this.#throwIfAborted();
-    const { version, isJson, path, data } = await SpineVersionManager.detectVersion(dirName, scene);
-    this.#throwIfAborted();
-    const spine = SpineVersionManager.getLib(version);
-    if (!spine) {
-      const msg = `Spine library for version ${version} not loaded.`;
-      showNotification(msg, 'error');
-      throw new Error(msg);
-    }
-    if (this._ctx && this._spine !== spine) this.dispose();
-    this._spine = spine;
-    this.spineVersion = version;
-    this._prefetched = { path, data };
-    const canvasSize = typeof options === 'boolean' ? undefined : options?.canvasSize;
-    if (canvasSize) {
-      this._canvas.width = canvasSize;
-      this._canvas.height = canvasSize;
-    } else {
-      const dpr = window.devicePixelRatio || 1;
-      this._canvas.width = Math.round(window.innerWidth * dpr);
-      this._canvas.height = Math.round(window.innerHeight * dpr);
-      this._canvas.style.width = `${window.innerWidth}px`;
-      this._canvas.style.height = `${window.innerHeight}px`;
-    }
-    if (this._ctx) {
-      this._setAlphaMode(this._alphaMode);
-      const gl = this._ctx.gl;
-      gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, this._effectiveAlphaMode === 'unpack');
-    } else {
-      await this.initCtx(this._alphaMode);
-    }
-    this.#throwIfAborted();
-    this._detectAlphaOnLoad = typeof options === 'boolean' ? options : !!options?.detectAlpha;
-    await this.loadAssets(dirName, scene, isJson);
-    await this._waitForAssets();
-    this.#throwIfAborted();
-    if (typeof options === 'object' && 'onAssetsReady' in options && typeof options.onAssetsReady === 'function') {
-      options.onAssetsReady();
-    }
-    await this.processLoadedAssets();
-    this.#throwIfAborted();
   }
 
   abort() {
@@ -126,11 +136,15 @@ export class SpineRenderer extends SpineRendererBase {
       this.#requestId = undefined;
       return;
     }
-    const now = Date.now() / 1000;
-    const delta = now - this.#lastFrameTime;
-    this.#lastFrameTime = now;
-    this.render(delta, { dpr: window.devicePixelRatio || 1 });
-    if (this._fitRevealReady) this._revealCanvas();
+    try {
+      const now = Date.now() / 1000;
+      const delta = now - this.#lastFrameTime;
+      this.#lastFrameTime = now;
+      this.render(delta, { dpr: window.devicePixelRatio || 1 });
+      if (this._fitRevealReady) this._revealCanvas();
+    } catch (err) {
+      logError('SpineRenderer', 'renderLoop', err, {}, { dedupeMs: 3000 });
+    }
     this.#requestId = requestAnimationFrame(() => this.#renderLoop());
   }
 

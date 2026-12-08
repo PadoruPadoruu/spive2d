@@ -36,6 +36,8 @@ import {
 import { createSorter } from '../utils.js';
 import { appState } from '../appState.svelte.js';
 import { meshContainsPoint, toTriangles } from '../pick.js';
+import { logError, logWarn, guardCondition } from '../errorLogger.js';
+import { buildSpineInteractionScript } from '../interactionScript.js';
 
 const sortByDisplayName = createSorter(item => item.displayName || item.name);
 const REGION_TRIANGLES = [0, 1, 2, 2, 3, 0];
@@ -87,9 +89,18 @@ export class SpineRendererBase extends BaseRenderer {
   _skeletonRenderer = null;
   _assetManager = null;
   _mvp = null;
+  _cellMvp = null;
   _dirName = '';
   _fileNames = null;
   _skeletons = {};
+  _baseAnimation = '';
+  _faceSyncAnimations = [];
+  _multiAnimationEnabled = false;
+  _multiAnimations = [];
+  _multiAnimationLayout = 'grid';
+  _multiInstances = [];
+  _sharedFrameTime = 0;
+  _interactionScript = null;
   _interactionTargetTrace = null;
   _animationStates = [];
   _alphaMode = 'pma';
@@ -206,30 +217,52 @@ export class SpineRendererBase extends BaseRenderer {
       this._skeletonRenderer.pmaAdditiveBatching = false;
     }
     this._mvp = new this._spine.Matrix4();
+    this._cellMvp = new this._spine.Matrix4();
   }
 
   async setAlphaMode(mode) {
-    this._setAlphaMode(mode);
-    if (this._ctx?.gl) {
-      const gl = this._ctx.gl;
-      gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, this._effectiveAlphaMode === 'unpack');
+    if (!guardCondition(typeof mode === 'string' && mode.length > 0, 'SpineRenderer', 'setAlphaMode', 'Invalid alpha mode', { mode })) {
+      return;
     }
-    if (this._dirName) {
-      await this.loadAssets(this._dirName, this._fileNames, this._isFileJson);
-      await this._waitForAssets();
-      await this.processLoadedAssets();
-      if (this._activeSkins) {
-        this.applySkins(Array.from(this._activeSkins));
+    const prevBaseAnimation = this._baseAnimation;
+    const prevFaceSync = [...this._faceSyncAnimations];
+    const prevMultiEnabled = this._multiAnimationEnabled;
+    const prevMultiAnimations = [...this._multiAnimations];
+    const prevMultiLayout = this._multiAnimationLayout;
+    const prevActiveSkins = this._activeSkins ? Array.from(this._activeSkins) : null;
+    try {
+      this._setAlphaMode(mode);
+      if (this._ctx?.gl) {
+        const gl = this._ctx.gl;
+        gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, this._effectiveAlphaMode === 'unpack');
       }
+      if (this._dirName) {
+        await this.loadAssets(this._dirName, this._fileNames, this._isFileJson);
+        await this._waitForAssets();
+        await this.processLoadedAssets();
+        if (prevActiveSkins) {
+          this.applySkins(prevActiveSkins);
+        }
+        this._faceSyncAnimations = prevFaceSync;
+        this._multiAnimationLayout = prevMultiLayout;
+        if (prevMultiEnabled && prevMultiAnimations.length > 0) {
+          await this.setMultiAnimations(prevMultiAnimations, { enabled: true, layout: prevMultiLayout });
+        } else if (prevBaseAnimation || prevFaceSync.length > 0) {
+          await this.setAnimation(prevBaseAnimation);
+        }
+      }
+    } catch (err) {
+      logError('SpineRenderer', 'setAlphaMode', err, { mode });
+      throw err;
     }
   }
 
   setSpeed(speed) {
-    this._speed = speed;
+    this._speed = Number.isFinite(speed) ? Math.max(0.01, Math.min(speed, 10)) : 1.0;
   }
 
   setPaused(paused) {
-    this._paused = paused;
+    this._paused = !!paused;
   }
 
   setTextureFilter(filter) {
@@ -262,12 +295,21 @@ export class SpineRendererBase extends BaseRenderer {
   }
 
   getCurrentTime() {
+    if (this._multiAnimationEnabled && this._multiInstances.length > 0) {
+      const duration = this.getAnimationDuration();
+      if (duration > 0 && Number.isFinite(this._sharedFrameTime)) {
+        return ((this._sharedFrameTime % duration) + duration) % duration;
+      }
+      return 0;
+    }
     for (const key of this._getSortedSkeletonKeys()) {
-      const entry = this._skeletons[key]?.state.tracks[0];
-      if (!entry) continue;
-      const duration = entry.animation.duration;
-      if (duration > 0) {
-        return entry.trackTime % duration;
+      const tracks = this._skeletons[key]?.state?.tracks || [];
+      for (const entry of tracks) {
+        if (!entry?.animation) continue;
+        const duration = entry.animation.duration;
+        if (duration > 0) {
+          return ((entry.trackTime % duration) + duration) % duration;
+        }
       }
     }
     return 0;
@@ -296,12 +338,22 @@ export class SpineRendererBase extends BaseRenderer {
   }
 
   async loadAssets(dirName, scene, isJson) {
+    if (!guardCondition(typeof dirName === 'string' && dirName.length > 0 && !!scene, 'SpineRenderer', 'loadAssets', 'Invalid dirName or scene descriptor', { dirName, scene })) {
+      return;
+    }
     this._dirName = dirName;
     this._fileNames = scene;
     this._isFileJson = isJson;
     this._siblingFilesCache = null;
     this._disposeMasks();
     this._skeletons = {};
+    this._baseAnimation = '';
+    this._faceSyncAnimations = [];
+    this._multiAnimationEnabled = false;
+    this._multiAnimations = [];
+    this._multiInstances = [];
+    this._sharedFrameTime = 0;
+    this._interactionScript = null;
     this._animationStates = [];
     this._attachmentsCache = {};
     this._evidenceCache = new Map();
@@ -346,26 +398,38 @@ export class SpineRendererBase extends BaseRenderer {
   }
 
   async processLoadedAssets() {
-    await this._applyDetectedAlphaMode();
-    const sceneInfo = this._fileNames;
-    if (sceneInfo.isMerged) {
-      for (let i = 0; i < sceneInfo.files.length; i++) {
-        const skel = await this._loadSkeleton(sceneInfo.files[i]);
-        if (skel) this._skeletons[String(i)] = skel;
+    try {
+      await this._applyDetectedAlphaMode();
+      const sceneInfo = this._fileNames;
+      if (!guardCondition(!!sceneInfo, 'SpineRenderer', 'processLoadedAssets', 'Scene metadata missing during asset processing')) {
+        return;
       }
-    } else {
-      const skel0 = await this._loadSkeleton(sceneInfo.name);
-      if (skel0) this._skeletons['0'] = skel0;
-      for (let i = 0; i < sceneInfo.files.length; i++) {
-        const name2 = extraModelName(sceneInfo, sceneInfo.files[i]);
-        if (!name2) continue;
-        const skelN = await this._loadSkeleton(name2);
-        if (skelN) this._skeletons[String(i + 1)] = skelN;
+      if (sceneInfo.isMerged) {
+        for (let i = 0; i < sceneInfo.files.length; i++) {
+          const skel = await this._loadSkeleton(sceneInfo.files[i]);
+          if (skel) this._skeletons[String(i)] = skel;
+        }
+      } else {
+        const skel0 = await this._loadSkeleton(sceneInfo.name);
+        if (skel0) this._skeletons['0'] = skel0;
+        for (let i = 0; i < sceneInfo.files.length; i++) {
+          const name2 = extraModelName(sceneInfo, sceneInfo.files[i]);
+          if (!name2) continue;
+          const skelN = await this._loadSkeleton(name2);
+          if (skelN) this._skeletons[String(i + 1)] = skelN;
+        }
       }
+      if (Object.keys(this._skeletons).length === 0) {
+        logError('SpineRenderer', 'processLoadedAssets', new Error('No Spine skeletons were successfully loaded'), { scene: sceneInfo.name });
+      }
+      this._invalidatePrimary();
+      this._hideMaskMosaicAttachments();
+      this._interactionScript = buildSpineInteractionScript(this._skeletons, { modelName: sceneInfo.name || '' });
+      if (!this._thumbnail) this._scheduleFitBounds();
+    } catch (err) {
+      logError('SpineRenderer', 'processLoadedAssets', err, { scene: this._fileNames?.name });
+      throw err;
     }
-    this._invalidatePrimary();
-    this._hideMaskMosaicAttachments();
-    if (!this._thumbnail) this._scheduleFitBounds();
   }
 
   _getSlotSkeleton(slot) {
@@ -1378,24 +1442,39 @@ export class SpineRendererBase extends BaseRenderer {
     return { offset, size, core: setupCoreBox, isDefault };
   }
 
-  render(delta = 0, options = {}) {
-    if (!this._ctx) return;
-    const gl = this._ctx.gl;
-    if (!gl) return;
-    this.updateMVP(options);
-    gl.clearColor(0, 0, 0, 0);
-    gl.clear(gl.COLOR_BUFFER_BIT);
-    const sortedKeys = this._getSortedSkeletonKeys();
+  _applyParameterOverridesToSkeleton(skeleton, skeletonId) {
+    if (!skeleton || this.parameterOverrides.size === 0) return;
+    const skelIdInt = parseInt(skeletonId, 10);
+    for (const [rawIndex, value] of this.parameterOverrides) {
+      const idx = Number(rawIndex);
+      if (Math.floor(idx / 1000000) !== skelIdInt) continue;
+      const target = decodeParameterLocalId(idx % 1000000, skeleton);
+      if (!target) continue;
+      let obj = null;
+      if (target.kind === 'bones') obj = skeleton.findBone?.(target.name);
+      else if (target.kind === 'ik') obj = skeleton.findIkConstraint?.(target.name);
+      else if (target.kind === 'transform') obj = skeleton.findTransformConstraint?.(target.name);
+      else if (target.kind === 'path') obj = skeleton.findPathConstraint?.(target.name);
+      if (obj) setTargetProperty(obj, target.prop, Number(value));
+    }
+  }
+
+  _drawSkeletonSet(skeletonsMap, dt, mvpMatrix, isPrimarySet = false) {
+    const sortedKeys = this._getSortedSkeletonKeys(skeletonsMap);
     for (const key of sortedKeys) {
-      const entry = this._skeletons[key];
+      const entry = skeletonsMap[key];
+      if (!entry?.skeleton || !entry?.state) continue;
       const { skeleton, state } = entry;
-      const advance = delta > 0 && !this._paused;
-      if (advance) state.update(delta * this._speed);
+      if (dt > 0) state.update(dt);
       state.apply(skeleton);
-      this._applyParameterOverrides(key);
-      if (advance) skeleton.update?.(delta * this._speed);
+      if (isPrimarySet) {
+        this._applyParameterOverrides(key);
+      } else {
+        this._applyParameterOverridesToSkeleton(skeleton, key);
+      }
+      if (dt > 0) skeleton.update?.(dt);
       skeleton.updateWorldTransform(2);
-      this._syncHiddenAttachments(skeleton, key, true);
+      this._syncHiddenAttachments(skeleton, key, isPrimarySet);
       const maskShader = entry.mask ? this._getMaskShader() : null;
       let shader = maskShader || this._shader;
       shader.bind();
@@ -1404,7 +1483,7 @@ export class SpineRendererBase extends BaseRenderer {
         shader.bind();
       }
       shader.setUniformi(this._spine.Shader.SAMPLER, 0);
-      shader.setUniform4x4f(this._spine.Shader.MVP_MATRIX, this._mvp.values);
+      shader.setUniform4x4f(this._spine.Shader.MVP_MATRIX, mvpMatrix.values);
       this._batcher.begin(shader);
       this._skeletonRenderer.premultipliedAlpha = this._isPremultipliedAlpha();
       this._skeletonRenderer.draw(this._batcher, skeleton);
@@ -1412,38 +1491,117 @@ export class SpineRendererBase extends BaseRenderer {
     }
   }
 
-  updateMVP(options = {}) {
+  render(delta = 0, options = {}) {
     if (!this._ctx) return;
+    const gl = this._ctx.gl;
+    if (!gl) return;
+    try {
+      const dt = (delta > 0 && !this._paused && Number.isFinite(delta)) ? delta * this._speed : 0;
+      if (dt > 0) this._sharedFrameTime += dt;
+
+      const canvasW = this._canvas.width;
+      const canvasH = this._canvas.height;
+      gl.viewport(0, 0, canvasW, canvasH);
+      gl.clearColor(0, 0, 0, 0);
+      gl.clear(gl.COLOR_BUFFER_BIT);
+
+      if (this._multiAnimationEnabled && this._multiInstances.length > 0) {
+        const count = this._multiInstances.length;
+        if (this._multiAnimationLayout === 'grid' && count > 1) {
+          const cols = Math.ceil(Math.sqrt(count));
+          const rows = Math.ceil(count / cols);
+          const cellW = Math.max(1, Math.floor(canvasW / cols));
+          const cellH = Math.max(1, Math.floor(canvasH / rows));
+          const cellMvp = this._cellMvp || (this._cellMvp = new this._spine.Matrix4());
+          const cellOptions = {
+            ...options,
+            marginX: (options.marginX || 0) / cols,
+            marginY: (options.marginY || 0) / rows,
+            contentWidth: options.contentWidth ? Math.max(1, Math.floor(options.contentWidth / cols)) : undefined,
+            contentHeight: options.contentHeight ? Math.max(1, Math.floor(options.contentHeight / rows)) : undefined,
+          };
+          gl.enable(gl.SCISSOR_TEST);
+          try {
+            for (let i = 0; i < count; i++) {
+              const col = i % cols;
+              const row = Math.floor(i / cols);
+              const vpX = col * cellW;
+              const vpY = canvasH - (row + 1) * cellH;
+              if (!this._computeMVPForSize(cellMvp, cellW, cellH, cellOptions)) continue;
+              gl.viewport(vpX, vpY, cellW, cellH);
+              gl.scissor(vpX, vpY, cellW, cellH);
+              this._drawSkeletonSet(this._multiInstances[i].skeletons, dt, cellMvp, i === 0);
+            }
+          } finally {
+            gl.disable(gl.SCISSOR_TEST);
+            gl.viewport(0, 0, canvasW, canvasH);
+          }
+          // Keep full-canvas MVP updated for overlays/picking
+          this.updateMVP(options);
+          return;
+        }
+
+        // Overlay mode (or single active instance): render all instances on the same canvas & frame
+        this.updateMVP(options);
+        for (let i = 0; i < count; i++) {
+          this._drawSkeletonSet(this._multiInstances[i].skeletons, dt, this._mvp, i === 0);
+        }
+        return;
+      }
+
+      this.updateMVP(options);
+      this._drawSkeletonSet(this._skeletons, dt, this._mvp, true);
+    } catch (err) {
+      logError('SpineRenderer', 'render', err, {
+        multiAnimationEnabled: this._multiAnimationEnabled,
+        multiAnimationLayout: this._multiAnimationLayout,
+        multiCount: this._multiInstances.length,
+        faceSyncCount: this._faceSyncAnimations.length,
+      }, { dedupeMs: 3000 });
+    }
+  }
+
+  _computeMVPForSize(targetMvp, width, height, options = {}) {
     const primary = this._getPrimarySkeleton();
     if (!primary?.entry) {
       const keys = Object.keys(this._skeletons || {});
       if (keys.length > 0) {
-        console.warn(`[SpineRendererBase] updateMVP failed: no primary skeleton. keys=`, keys);
+        logWarn('SpineRenderer', 'updateMVP', 'No primary skeleton available', { keys }, { dedupeMs: 3000 });
       }
-      return;
+      return false;
     }
     const fitBounds = this._getFitBounds(primary.entry, options.ignoreTransform ? 2.5 : 1.15);
+    if (!fitBounds?.size || !(fitBounds.size.x > 0) || !(fitBounds.size.y > 0)) {
+      logWarn('SpineRenderer', 'updateMVP', 'Invalid fitBounds while computing MVP', { fitBounds }, { dedupeMs: 3000 });
+      return false;
+    }
     let screenBaseScale = options.screenBaseScale;
-    if (!screenBaseScale && !this.isExport) {
+    if (!screenBaseScale && !this.isExport && typeof window !== 'undefined' && window.innerWidth > 0 && window.innerHeight > 0) {
       screenBaseScale = Math.max(
-        fitBounds.size.x / (window.innerWidth),
-        fitBounds.size.y / (window.innerHeight)
+        fitBounds.size.x / window.innerWidth,
+        fitBounds.size.y / window.innerHeight
       );
     }
-    const applyMvp = (b) => calculateSpineMVP(this._spine, this._mvp, this._canvas.width, this._canvas.height, b, {
+    calculateSpineMVP(this._spine, targetMvp, width, height, fitBounds, {
       scale: this._scale,
       x: this._moveX,
       y: this._moveY,
       rotation: this._rotate
     }, { ...options, screenBaseScale });
-    applyMvp(fitBounds);
+    return true;
+  }
+
+  updateMVP(options = {}) {
+    if (!this._ctx) return;
+    if (!this._computeMVPForSize(this._mvp, this._canvas.width, this._canvas.height, options)) return;
     this._ctx.gl.viewport(0, 0, this._canvas.width, this._canvas.height);
   }
 
-  _getSortedSkeletonKeys() {
+  _getSortedSkeletonKeys(skeletonsMap = this._skeletons) {
     const sceneInfo = this._fileNames;
-    return Object.keys(this._skeletons).sort((a, b) => {
+    return Object.keys(skeletonsMap || {}).sort((a, b) => {
       const getLayer = (k) => {
+        if (!sceneInfo) return 0;
         if (!sceneInfo.isMerged && k === '0') return 0;
         const name = (sceneInfo.isMerged ? sceneInfo.files[parseInt(k)] : sceneInfo.files[parseInt(k) - 1] || '').toLowerCase();
         return name.includes('_fg') ? 1 : (name.includes('_bg') ? -1 : 0);
@@ -1731,6 +1889,13 @@ export class SpineRendererBase extends BaseRenderer {
     this._suppressedAttachments = {};
     this._activeSkins = null;
     this._skeletons = {};
+    this._baseAnimation = '';
+    this._faceSyncAnimations = [];
+    this._multiAnimationEnabled = false;
+    this._multiAnimations = [];
+    this._multiInstances = [];
+    this._sharedFrameTime = 0;
+    this._interactionScript = null;
     this._animationStates = [];
     this._primaryCache = null;
     this._resetParameterInfluence();
@@ -1747,6 +1912,13 @@ export class SpineRendererBase extends BaseRenderer {
     this._maskShader = null;
     this._maskShaderFailed = false;
     this._skeletons = {};
+    this._baseAnimation = '';
+    this._faceSyncAnimations = [];
+    this._multiAnimationEnabled = false;
+    this._multiAnimations = [];
+    this._multiInstances = [];
+    this._sharedFrameTime = 0;
+    this._interactionScript = null;
     this._animationStates = [];
     this._primaryCache = null;
     if (this._evidenceCache) this._evidenceCache.clear();
@@ -1825,9 +1997,25 @@ export class SpineRendererBase extends BaseRenderer {
   }
 
   getAnimationDuration() {
+    if (this._multiAnimationEnabled && this._multiInstances.length > 0) {
+      let maxDuration = 0;
+      for (const instance of this._multiInstances) {
+        for (const key of this._getSortedSkeletonKeys(instance.skeletons)) {
+          const tracks = instance.skeletons[key]?.state?.tracks || [];
+          for (const entry of tracks) {
+            const d = entry?.animation?.duration || 0;
+            if (d > maxDuration) maxDuration = d;
+          }
+        }
+      }
+      if (maxDuration > 0) return maxDuration;
+    }
     for (const key of this._getSortedSkeletonKeys()) {
-      const duration = this._skeletons[key]?.state.tracks[0]?.animation.duration;
-      if (duration !== undefined && duration > 0) return duration;
+      const tracks = this._skeletons[key]?.state?.tracks || [];
+      for (const entry of tracks) {
+        const duration = entry?.animation?.duration;
+        if (duration !== undefined && duration > 0) return duration;
+      }
     }
     return 0.1;
   }
@@ -1852,97 +2040,311 @@ export class SpineRendererBase extends BaseRenderer {
     return result;
   }
 
-  async setAnimation(value) {
-    await this.setAnimations(value === '' ? [] : [value]);
+  _sanitizeAnimationList(values, scope, action) {
+    if (!Array.isArray(values)) {
+      logWarn(scope, action, 'Expected an array of animation names', { receivedType: typeof values });
+      return [];
+    }
+    const available = new Set(this.getAnimations().map((anim) => anim.value));
+    const cleaned = [];
+    const seen = new Set();
+    for (const value of values) {
+      if (typeof value !== 'string') {
+        logWarn(scope, action, 'Ignoring non-string animation value', { value });
+        continue;
+      }
+      const trimmed = value.trim();
+      if (!trimmed || seen.has(trimmed)) continue;
+      if (available.size > 0 && !available.has(trimmed)) {
+        logWarn(scope, action, `Animation "${trimmed}" not found in loaded Spine skeletons`, {
+          animation: trimmed,
+          availableCount: available.size,
+        });
+        continue;
+      }
+      seen.add(trimmed);
+      cleaned.push(trimmed);
+    }
+    return cleaned;
   }
 
-  async setAnimations(values) {
-    this._resetParameterInfluence();
-    const animations = [...new Set(values.filter(value => typeof value === 'string' && value !== ''))];
-    for (const key in this._skeletons) {
-      const entry = this._skeletons[key];
+  _applyTracksToSkeletonSet(skeletonsMap, baseAnimation, faceSyncAnimations = [], syncTime = 0, isPrimarySet = false) {
+    const trackNames = [];
+    if (baseAnimation) trackNames.push(baseAnimation);
+    for (const faceAnim of faceSyncAnimations) {
+      if (faceAnim && !trackNames.includes(faceAnim)) {
+        trackNames.push(faceAnim);
+      }
+    }
+    for (const key in skeletonsMap) {
+      const entry = skeletonsMap[key];
+      if (!entry?.skeleton || !entry?.state) continue;
       entry.state.clearTracks();
-      if (animations.length === 0) {
+      if (trackNames.length === 0) {
         setToSetupPose(entry.skeleton);
         entry.state.apply(entry.skeleton);
         entry.skeleton.updateWorldTransform(2);
-      } else {
-        let hasAnimation = false;
-        let trackIndex = 0;
-        animations.forEach(value => {
-          if (entry.skeleton.data.findAnimation(value)) {
-            entry.state.setAnimation(trackIndex++, value, true);
-            hasAnimation = true;
+        continue;
+      }
+      let hasAnimation = false;
+      let trackIndex = 0;
+      for (const animName of trackNames) {
+        if (entry.skeleton.data.findAnimation(animName)) {
+          const trackEntry = entry.state.setAnimation(trackIndex++, animName, true);
+          if (trackEntry && Number.isFinite(syncTime) && syncTime > 0) {
+            const dur = trackEntry.animation?.duration || 0;
+            trackEntry.trackTime = dur > 0 ? (syncTime % dur) : syncTime;
           }
-        });
-        if (!hasAnimation) {
-          setToSetupPose(entry.skeleton);
-          entry.state.apply(entry.skeleton);
-          entry.skeleton.updateWorldTransform(2);
+          hasAnimation = true;
         }
       }
+      if (!hasAnimation) {
+        setToSetupPose(entry.skeleton);
+      }
+      entry.state.apply(entry.skeleton);
+      if (isPrimarySet) {
+        this._applyParameterOverrides(key);
+      } else {
+        this._applyParameterOverridesToSkeleton(entry.skeleton, key);
+      }
+      entry.skeleton.updateWorldTransform(2);
+      this._syncHiddenAttachments(entry.skeleton, key, isPrimarySet);
     }
+  }
+
+  _cloneSkeletonEntry(sourceEntry) {
+    const data = sourceEntry.skeleton.data;
+    const skeleton = new this._spine.Skeleton(data);
+    if (this._activeSkins && this._activeSkins.size > 0) {
+      const combined = new this._spine.Skin('_');
+      for (const name of this._activeSkins) {
+        const skin = data.findSkin(name);
+        if (skin) combined.addSkin(skin);
+      }
+      skeleton.setSkin(combined);
+    } else if (sourceEntry.skeleton.skin) {
+      skeleton.setSkin(sourceEntry.skeleton.skin);
+    } else if (data.defaultSkin) {
+      skeleton.setSkin(data.defaultSkin);
+    }
+    setToSetupPose(skeleton);
+    skeleton.updateWorldTransform(2);
+    const stateData = new this._spine.AnimationStateData(data);
+    const state = new this._spine.AnimationState(stateData);
+    return {
+      skeleton,
+      state,
+      bounds: sourceEntry.bounds,
+      fitBounds: sourceEntry.fitBounds,
+      subjectBounds: sourceEntry.subjectBounds,
+      name: sourceEntry.name,
+      mask: sourceEntry.mask,
+      designRect: sourceEntry.designRect,
+      atlas: sourceEntry.atlas,
+    };
+  }
+
+  _rebuildMultiInstances(syncTime = 0) {
+    const instances = [];
+    if (!this._multiAnimationEnabled || this._multiAnimations.length === 0) {
+      this._multiInstances = instances;
+      return;
+    }
+    for (const animName of this._multiAnimations) {
+      const clonedSkeletons = {};
+      for (const key in this._skeletons) {
+        const sourceEntry = this._skeletons[key];
+        if (!sourceEntry?.skeleton) continue;
+        clonedSkeletons[key] = this._cloneSkeletonEntry(sourceEntry);
+      }
+      this._applyTracksToSkeletonSet(clonedSkeletons, animName, this._faceSyncAnimations, syncTime, instances.length === 0);
+      instances.push({ animation: animName, skeletons: clonedSkeletons });
+    }
+    this._multiInstances = instances;
+  }
+
+  async setAnimation(value) {
+    try {
+      if (value !== '' && typeof value !== 'string') {
+        logWarn('SpineRenderer', 'setAnimation', 'Invalid animation name', { value });
+        return;
+      }
+      this._resetParameterInfluence();
+      const target = typeof value === 'string' ? value.trim() : '';
+      if (target) {
+        const available = new Set(this.getAnimations().map((a) => a.value));
+        if (available.size > 0 && !available.has(target)) {
+          logWarn('SpineRenderer', 'setAnimation', `Animation "${target}" not found`, { target });
+          return;
+        }
+      }
+      this._baseAnimation = target;
+      this._sharedFrameTime = 0;
+      if (!this._multiAnimationEnabled || this._multiInstances.length === 0) {
+        this._applyTracksToSkeletonSet(this._skeletons, this._baseAnimation, this._faceSyncAnimations, 0, true);
+      }
+      if (this._paused && this._ctx) {
+        this.render(0, { dpr: typeof window !== 'undefined' ? (window.devicePixelRatio || 1) : 1 });
+      }
+    } catch (err) {
+      logError('SpineRenderer', 'setAnimation', err, { value });
+    }
+  }
+
+  /**
+   * Independent Face Sync feature: layer selected face/expression animations onto higher tracks
+   * overlapping the active skeleton(s) on the same frame.
+   */
+  async setFaceSyncAnimations(values) {
+    try {
+      this._resetParameterInfluence();
+      const faceAnimations = this._sanitizeAnimationList(values, 'FaceSync', 'setFaceSyncAnimations');
+      const syncTime = this.getCurrentTime();
+      this._sharedFrameTime = syncTime;
+      this._faceSyncAnimations = faceAnimations;
+
+      if (this._multiAnimationEnabled && this._multiInstances.length > 0) {
+        this._multiInstances.forEach((instance, idx) => {
+          this._applyTracksToSkeletonSet(instance.skeletons, instance.animation, this._faceSyncAnimations, syncTime, idx === 0);
+        });
+      } else {
+        this._applyTracksToSkeletonSet(this._skeletons, this._baseAnimation, this._faceSyncAnimations, syncTime, true);
+      }
+      if (this._paused && this._ctx) {
+        this.render(0, { dpr: typeof window !== 'undefined' ? (window.devicePixelRatio || 1) : 1 });
+      }
+    } catch (err) {
+      logError('FaceSync', 'setFaceSyncAnimations', err, { values });
+    }
+  }
+
+  /**
+   * Independent Multi-Animation Canvas Layout feature: render multiple animations simultaneously
+   * in the canvas (Grid or Overlay layout) synchronized to the exact same frame.
+   */
+  async setMultiAnimations(values, options = {}) {
+    try {
+      this._resetParameterInfluence();
+      const enabled = options.enabled !== undefined ? !!options.enabled : (Array.isArray(values) && values.length > 0);
+      if (options.layout !== undefined) {
+        this.setMultiAnimationLayout(options.layout);
+      }
+      const animations = this._sanitizeAnimationList(values, 'MultiAnimation', 'setMultiAnimations');
+      const syncTime = this.getCurrentTime();
+      this._sharedFrameTime = syncTime;
+      this._multiAnimationEnabled = enabled;
+      this._multiAnimations = animations;
+
+      if (enabled && animations.length > 0) {
+        this._rebuildMultiInstances(syncTime);
+      } else {
+        this._multiInstances = [];
+        this._applyTracksToSkeletonSet(this._skeletons, this._baseAnimation, this._faceSyncAnimations, syncTime, true);
+      }
+      if (this._paused && this._ctx) {
+        this.render(0, { dpr: typeof window !== 'undefined' ? (window.devicePixelRatio || 1) : 1 });
+      }
+    } catch (err) {
+      logError('MultiAnimation', 'setMultiAnimations', err, { values, options });
+    }
+  }
+
+  setMultiAnimationLayout(mode) {
+    if (!guardCondition(mode === 'grid' || mode === 'overlay', 'MultiAnimation', 'setMultiAnimationLayout', 'Unsupported layout mode (expected "grid" or "overlay")', { mode })) {
+      return;
+    }
+    this._multiAnimationLayout = mode;
+    if (this._paused && this._ctx) {
+      this.render(0, { dpr: typeof window !== 'undefined' ? (window.devicePixelRatio || 1) : 1 });
+    }
+  }
+
+  async setAnimations(values) {
+    // Backward-compatible wrapper: treat first as base and remaining as face-sync tracks
+    const sanitized = this._sanitizeAnimationList(values, 'SpineRenderer', 'setAnimations');
+    this._baseAnimation = sanitized[0] || '';
+    this._faceSyncAnimations = sanitized.slice(1);
+    this._multiAnimationEnabled = false;
+    this._multiAnimations = [];
+    this._multiInstances = [];
+    this._sharedFrameTime = 0;
+    this._applyTracksToSkeletonSet(this._skeletons, this._baseAnimation, this._faceSyncAnimations, 0, true);
+  }
+
+  getInteractionScript() {
+    if (!this._interactionScript && Object.keys(this._skeletons).length > 0) {
+      this._interactionScript = buildSpineInteractionScript(this._skeletons, { modelName: this._fileNames?.name || '' });
+    }
+    return this._interactionScript;
   }
 
   getInteractionTargetAt(clientX, clientY) {
     this._interactionTargetTrace = null;
     if (!this._ctx || !this._mvp || this.isExport || this._thumbnail) return '';
-    const rect = this._canvas.getBoundingClientRect();
-    if (!(rect.width > 0) || !(rect.height > 0)) return '';
-    const m = this._mvp.values;
-    const ndcX = ((clientX - rect.left) / rect.width) * 2 - 1;
-    const ndcY = 1 - ((clientY - rect.top) / rect.height) * 2;
-    const offsetX = ndcX - m[12];
-    const offsetY = ndcY - m[13];
-    const determinant = m[0] * m[5] - m[4] * m[1];
-    if (!Number.isFinite(determinant) || Math.abs(determinant) < 1e-10) return '';
-    const worldX = (offsetX * m[5] - m[4] * offsetY) / determinant;
-    const worldY = (m[0] * offsetY - offsetX * m[1]) / determinant;
+    try {
+      const rect = this._canvas.getBoundingClientRect();
+      if (!(rect.width > 0) || !(rect.height > 0)) return '';
+      const script = this.getInteractionScript();
+      if (!script) return '';
 
-    const boundsType = this._spine?.SkeletonBounds;
-    if (typeof boundsType === 'function') {
-      const keys = this._getSortedSkeletonKeys().reverse();
-      for (const key of keys) {
-        const skeleton = this._skeletons[key]?.skeleton;
-        if (!skeleton) continue;
-        const bounds = new boundsType();
-        bounds.update(skeleton, true);
-        const hit = bounds.containsPoint(worldX, worldY);
-        if (hit?.name && this._findInteractionAnimations(hit.name).length > 0) {
-          this._interactionTargetTrace = { target: hit.name, source: 'bounding-box' };
+      const m = this._mvp.values;
+      const ndcX = ((clientX - rect.left) / rect.width) * 2 - 1;
+      const ndcY = 1 - ((clientY - rect.top) / rect.height) * 2;
+      const offsetX = ndcX - m[12];
+      const offsetY = ndcY - m[13];
+      const determinant = m[0] * m[5] - m[4] * m[1];
+      if (!Number.isFinite(determinant) || Math.abs(determinant) < 1e-10) return '';
+      const worldX = (offsetX * m[5] - m[4] * offsetY) / determinant;
+      const worldY = (m[0] * offsetY - offsetX * m[1]) / determinant;
+
+      const boundsType = this._spine?.SkeletonBounds;
+      if (typeof boundsType === 'function') {
+        const keys = this._getSortedSkeletonKeys().reverse();
+        for (const key of keys) {
+          const skeleton = this._skeletons[key]?.skeleton;
+          if (!skeleton) continue;
+          const bounds = new boundsType();
+          bounds.update(skeleton, true);
+          const hit = bounds.containsPoint(worldX, worldY);
+          if (hit?.name && script.findAnimations(hit.name, 'bounding-box').length > 0) {
+            this._interactionTargetTrace = { target: hit.name, source: 'bounding-box' };
+            return hit.name;
+          }
+        }
+      }
+
+      for (const hit of this._pickAttachments(clientX, clientY)) {
+        if (hit.name && script.findAnimations(hit.name, 'named-attachment').length > 0) {
+          this._interactionTargetTrace = { target: hit.name, source: 'named-attachment' };
           return hit.name;
         }
       }
-    }
 
-    for (const hit of this._pickAttachments(clientX, clientY)) {
-      if (hit.name && this._findInteractionAnimations(hit.name).length > 0) {
-        this._interactionTargetTrace = { target: hit.name, source: 'named-attachment' };
-        return hit.name;
-      }
+      const primary = this._getPrimarySkeleton()?.entry;
+      const fitBounds = primary && this._getFitBounds(primary, 1.15);
+      if (!fitBounds?.offset || !fitBounds?.size) return '';
+      const ratioX = this._canvas.width / rect.width;
+      const ratioY = this._canvas.height / rect.height;
+      const corners = [
+        this._projectToPixel(fitBounds.offset.x, fitBounds.offset.y),
+        this._projectToPixel(fitBounds.offset.x + fitBounds.size.x, fitBounds.offset.y),
+        this._projectToPixel(fitBounds.offset.x, fitBounds.offset.y + fitBounds.size.y),
+        this._projectToPixel(fitBounds.offset.x + fitBounds.size.x, fitBounds.offset.y + fitBounds.size.y),
+      ];
+      const top = rect.top + Math.min(...corners.map(point => point.py / ratioY));
+      const bottom = rect.top + Math.max(...corners.map(point => point.py / ratioY));
+      const left = rect.left + Math.min(...corners.map(point => point.px / ratioX));
+      const right = rect.left + Math.max(...corners.map(point => point.px / ratioX));
+      if (clientX < left || clientX > right || clientY < top || clientY > bottom || bottom <= top) return '';
+      const position = (clientY - top) / (bottom - top);
+      const zone = script.resolveZone(position);
+      if (!zone) return '';
+      this._interactionTargetTrace = { target: zone.key, source: 'dynamic-zone' };
+      return zone.key;
+    } catch (err) {
+      logError('SpineRenderer', 'getInteractionTargetAt', err, { clientX, clientY }, { dedupeMs: 3000 });
+      return '';
     }
-
-    const primary = this._getPrimarySkeleton()?.entry;
-    const fitBounds = primary && this._getFitBounds(primary, 1.15);
-    if (!fitBounds?.offset || !fitBounds?.size) return '';
-    const ratioX = this._canvas.width / rect.width;
-    const ratioY = this._canvas.height / rect.height;
-    const corners = [
-      this._projectToPixel(fitBounds.offset.x, fitBounds.offset.y),
-      this._projectToPixel(fitBounds.offset.x + fitBounds.size.x, fitBounds.offset.y),
-      this._projectToPixel(fitBounds.offset.x, fitBounds.offset.y + fitBounds.size.y),
-      this._projectToPixel(fitBounds.offset.x + fitBounds.size.x, fitBounds.offset.y + fitBounds.size.y),
-    ];
-    const top = rect.top + Math.min(...corners.map(point => point.py / ratioY));
-    const bottom = rect.top + Math.max(...corners.map(point => point.py / ratioY));
-    const left = rect.left + Math.min(...corners.map(point => point.px / ratioX));
-    const right = rect.left + Math.max(...corners.map(point => point.px / ratioX));
-    if (clientX < left || clientX > right || clientY < top || clientY > bottom || bottom <= top) return '';
-    const position = (clientY - top) / (bottom - top);
-    const zone = position < 0.38 ? 'head' : position < 0.72 ? 'body' : 'lowerbody';
-    if (this._findInteractionAnimations(zone).length === 0) return '';
-    this._interactionTargetTrace = { target: zone, source: 'vertical-zone' };
-    return zone;
   }
 
   getInteractionCoordinatesAt(clientX, clientY) {
@@ -1967,121 +2369,119 @@ export class SpineRendererBase extends BaseRenderer {
 
   getHitAreas() {
     if (!this._ctx || !this._mvp || this.isExport || this._thumbnail) return [];
-    const rect = this._canvas.getBoundingClientRect();
-    if (!(rect.width > 0) || !(rect.height > 0)) return [];
-    const ratioX = this._canvas.width / rect.width;
-    const ratioY = this._canvas.height / rect.height;
-    const project = vertices => {
-      const polygon = new Float32Array(vertices.length);
-      for (let i = 0; i + 1 < vertices.length; i += 2) {
-        const point = this._projectToPixel(vertices[i], vertices[i + 1]);
-        polygon[i] = point.px / ratioX;
-        polygon[i + 1] = point.py / ratioY;
+    try {
+      const rect = this._canvas.getBoundingClientRect();
+      if (!(rect.width > 0) || !(rect.height > 0)) return [];
+      const script = this.getInteractionScript();
+      const ratioX = this._canvas.width / rect.width;
+      const ratioY = this._canvas.height / rect.height;
+      const project = vertices => {
+        const polygon = new Float32Array(vertices.length);
+        for (let i = 0; i + 1 < vertices.length; i += 2) {
+          const point = this._projectToPixel(vertices[i], vertices[i + 1]);
+          polygon[i] = point.px / ratioX;
+          polygon[i + 1] = point.py / ratioY;
+        }
+        return polygon;
+      };
+      const boundsType = this._spine?.SkeletonBounds;
+      const authoredAreas = [];
+      if (typeof boundsType === 'function') {
+        for (const key of this._getSortedSkeletonKeys()) {
+          const skeleton = this._skeletons[key]?.skeleton;
+          if (!skeleton) continue;
+          const bounds = new boundsType();
+          bounds.update(skeleton, true);
+          for (let i = 0; i < (bounds.polygons?.length || 0); i++) {
+            const vertices = bounds.polygons[i];
+            const attachment = bounds.boundingBoxes?.[i];
+            if (vertices?.length >= 6) authoredAreas.push({ name: attachment?.name || 'Hit Area', polygon: project(vertices) });
+          }
+        }
       }
-      return polygon;
-    };
-    const boundsType = this._spine?.SkeletonBounds;
-    const authoredAreas = [];
-    if (typeof boundsType === 'function') {
+      if (authoredAreas.length > 0) return authoredAreas;
+
+      const namedAttachments = [];
       for (const key of this._getSortedSkeletonKeys()) {
         const skeleton = this._skeletons[key]?.skeleton;
         if (!skeleton) continue;
-        const bounds = new boundsType();
-        bounds.update(skeleton, true);
-        for (let i = 0; i < (bounds.polygons?.length || 0); i++) {
-          const vertices = bounds.polygons[i];
-          const attachment = bounds.boundingBoxes?.[i];
-          if (vertices?.length >= 6) authoredAreas.push({ name: attachment?.name || 'Hit Area', polygon: project(vertices) });
+        for (const slot of skeleton.drawOrder || skeleton.slots) {
+          const attachment = getSlotAttachment(slot);
+          if (!attachment || !this._pickableTriangles(attachment)) continue;
+          const name = attachment.name || slot.data?.name || '';
+          if (!name || !script || script.findAnimations(name, 'named-attachment').length === 0) continue;
+          const vertices = this._attachmentWorldVertices(slot, attachment);
+          if (vertices?.length >= 6) namedAttachments.push({ name, polygon: project(vertices) });
         }
       }
-    }
-    if (authoredAreas.length > 0) return authoredAreas;
+      if (namedAttachments.length > 0) return namedAttachments;
 
-    const namedAttachments = [];
-    for (const key of this._getSortedSkeletonKeys()) {
-      const skeleton = this._skeletons[key]?.skeleton;
-      if (!skeleton) continue;
-      for (const slot of skeleton.drawOrder || skeleton.slots) {
-        const attachment = getSlotAttachment(slot);
-        if (!attachment || !this._pickableTriangles(attachment)) continue;
-        const name = attachment.name || slot.data?.name || '';
-        if (!name || this._findInteractionAnimations(name).length === 0) continue;
-        const vertices = this._attachmentWorldVertices(slot, attachment);
-        if (vertices?.length >= 6) namedAttachments.push({ name, polygon: project(vertices) });
-      }
+      const primary = this._getPrimarySkeleton()?.entry;
+      const fitBounds = primary && this._getFitBounds(primary, 1.15);
+      if (!fitBounds?.offset || !fitBounds?.size || !script?.zones?.length) return [];
+      const corners = [
+        this._projectToPixel(fitBounds.offset.x, fitBounds.offset.y),
+        this._projectToPixel(fitBounds.offset.x + fitBounds.size.x, fitBounds.offset.y),
+        this._projectToPixel(fitBounds.offset.x, fitBounds.offset.y + fitBounds.size.y),
+        this._projectToPixel(fitBounds.offset.x + fitBounds.size.x, fitBounds.offset.y + fitBounds.size.y),
+      ];
+      const left = Math.min(...corners.map(point => point.px / ratioX));
+      const right = Math.max(...corners.map(point => point.px / ratioX));
+      const top = Math.min(...corners.map(point => point.py / ratioY));
+      const bottom = Math.max(...corners.map(point => point.py / ratioY));
+      if (!(right > left) || !(bottom > top)) return [];
+      const height = bottom - top;
+      return script.zones.map((zone) => {
+        const y0 = top + height * zone.start;
+        const y1 = top + height * zone.end;
+        return {
+          name: zone.name,
+          polygon: new Float32Array([left, y0, right, y0, right, y1, left, y1]),
+        };
+      });
+    } catch (err) {
+      logError('SpineRenderer', 'getHitAreas', err, {}, { dedupeMs: 3000 });
+      return [];
     }
-    if (namedAttachments.length > 0) return namedAttachments;
-
-    const primary = this._getPrimarySkeleton()?.entry;
-    const fitBounds = primary && this._getFitBounds(primary, 1.15);
-    if (!fitBounds?.offset || !fitBounds?.size) return [];
-    const corners = [
-      this._projectToPixel(fitBounds.offset.x, fitBounds.offset.y),
-      this._projectToPixel(fitBounds.offset.x + fitBounds.size.x, fitBounds.offset.y),
-      this._projectToPixel(fitBounds.offset.x, fitBounds.offset.y + fitBounds.size.y),
-      this._projectToPixel(fitBounds.offset.x + fitBounds.size.x, fitBounds.offset.y + fitBounds.size.y),
-    ];
-    const left = Math.min(...corners.map(point => point.px / ratioX));
-    const right = Math.max(...corners.map(point => point.px / ratioX));
-    const top = Math.min(...corners.map(point => point.py / ratioY));
-    const bottom = Math.max(...corners.map(point => point.py / ratioY));
-    if (!(right > left) || !(bottom > top)) return [];
-    return [
-      { name: 'Head zone', polygon: new Float32Array([left, top, right, top, right, top + (bottom - top) * 0.38, left, top + (bottom - top) * 0.38]) },
-      { name: 'Body zone', polygon: new Float32Array([left, top + (bottom - top) * 0.38, right, top + (bottom - top) * 0.38, right, top + (bottom - top) * 0.72, left, top + (bottom - top) * 0.72]) },
-      { name: 'Lower body zone', polygon: new Float32Array([left, top + (bottom - top) * 0.72, right, top + (bottom - top) * 0.72, right, bottom, left, bottom]) },
-    ].filter((area, index) => this._findInteractionAnimations(['head', 'body', 'lowerbody'][index]).length > 0);
   }
 
   _findInteractionAnimations(target) {
-    if (/^(?:artmesh|part|boundingbox|hitarea|attachment|slot)\d+$/i.test(String(target).replace(/[^a-z0-9]/gi, ''))) {
-      return [];
-    }
-    const words = value => String(value || '')
-      .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
-      .toLowerCase()
-      .split(/[^a-z0-9]+/)
-      .filter(Boolean);
-    const targetWords = words(target).filter(word =>
-      !['hit', 'area', 'bounding', 'box', 'part', 'attachment', 'tap', 'touch', 'flick', 'gesture', 'click'].includes(word)
-    );
-    if (targetWords.length === 0) return [];
-    const targetName = targetWords.join('');
-    const aliases = new Set(targetWords);
-    if (/(head|face|hair|eye|nose|brow)/.test(targetName)) {
-      for (const word of ['head', 'face', 'hair', 'eye', 'nose', 'brow']) aliases.add(word);
-    }
-    if (!/(lowerbody|downbody)/.test(targetName) && /(body|chest|xiong|waist|torso|shoulder)/.test(targetName)) {
-      for (const word of ['body', 'chest', 'xiong', 'waist', 'torso', 'shoulder']) aliases.add(word);
-    }
-    if (/(lowerbody|downbody|leg|hip|ass|thigh)/.test(targetName)) {
-      for (const word of ['lowerbody', 'downbody', 'leg', 'hip', 'ass', 'thigh']) aliases.add(word);
-    }
-    if (targetName.includes('hand')) aliases.add('hand');
-
-    return this.getAnimations().flatMap(animation => {
-      const matchedWords = words(animation.name).filter(word => aliases.has(word));
-      return matchedWords.length > 0
-        ? [{ ...animation, matchedWords, normalizedTarget: targetWords.join(' '), aliases: [...aliases] }]
-        : [];
-    });
+    const script = this.getInteractionScript();
+    return script ? script.findAnimations(target) : [];
   }
 
   async triggerInteraction(target = '') {
-    const matches = this._findInteractionAnimations(target);
-    const animation = matches[0];
-    if (!animation) return;
-    await this.setAnimation(animation.value);
-    if (appState.logInteractionAnimations) {
-      console.info('[Spive2D Interaction]', {
-        renderer: 'Spine',
-        target,
-        targetSource: this._interactionTargetTrace?.target === target ? this._interactionTargetTrace.source : 'direct-call',
-        normalizedTarget: animation.normalizedTarget,
-        aliases: animation.aliases,
-        matchingAnimations: matches.map(match => ({ name: match.name, value: match.value, matchedWords: match.matchedWords })),
-        selectedAnimation: { name: animation.name, value: animation.value },
-      });
+    try {
+      const script = this.getInteractionScript();
+      if (!script) return;
+      const sourceHint = this._interactionTargetTrace?.target === target ? this._interactionTargetTrace.source : 'direct-call';
+      const resolved = script.nextAnimationFor(target, sourceHint);
+      if (!resolved?.selected) return;
+      const { binding, selected, candidates } = resolved;
+      await this.setAnimation(selected.value);
+      if (appState.logInteractionAnimations) {
+        console.info('[Spive2D Interaction]', {
+          renderer: 'Spine',
+          target,
+          targetSource: sourceHint,
+          bindingId: binding.id,
+          normalizedTarget: binding.normalizedTarget,
+          tokens: binding.tokens,
+          matchReason: selected.matchReason,
+          score: selected.score,
+          matchedTokens: selected.matchedTokens,
+          matchingAnimations: candidates.map(match => ({
+            name: match.name,
+            value: match.value,
+            score: match.score,
+            matchReason: match.matchReason,
+            matchedTokens: match.matchedTokens,
+          })),
+          selectedAnimation: { name: selected.name, value: selected.value },
+        });
+      }
+    } catch (err) {
+      logError('SpineRenderer', 'triggerInteraction', err, { target });
     }
   }
 
@@ -2512,22 +2912,34 @@ export class SpineRendererBase extends BaseRenderer {
     return value;
   }
 
+  _allSkeletonSets() {
+    const sets = [this._skeletons];
+    for (const instance of this._multiInstances) {
+      if (instance?.skeletons) sets.push(instance.skeletons);
+    }
+    return sets;
+  }
+
   resetOverrides(category) {
     super.resetOverrides(category);
     if (category === 'parameters') {
-      for (const key in this._skeletons) {
-        const { skeleton, state } = this._skeletons[key];
-        setToSetupPose(skeleton);
-        state.apply(skeleton);
-        skeleton.updateWorldTransform(2);
+      for (const skelSet of this._allSkeletonSets()) {
+        for (const key in skelSet) {
+          const { skeleton, state } = skelSet[key];
+          setToSetupPose(skeleton);
+          state.apply(skeleton);
+          skeleton.updateWorldTransform(2);
+        }
       }
     } else if (category === 'attachments') {
       this._attachmentsCache = {};
-      for (const key in this._skeletons) {
-        const { skeleton, state } = this._skeletons[key];
-        setToSetupPose(skeleton);
-        state.apply(skeleton);
-        skeleton.updateWorldTransform(2);
+      for (const skelSet of this._allSkeletonSets()) {
+        for (const key in skelSet) {
+          const { skeleton, state } = skelSet[key];
+          setToSetupPose(skeleton);
+          state.apply(skeleton);
+          skeleton.updateWorldTransform(2);
+        }
       }
       this._hideMaskMosaicAttachments();
     }
@@ -2542,23 +2954,29 @@ export class SpineRendererBase extends BaseRenderer {
   }
 
   applySkins(names) {
-    this._resetParameterInfluence();
-    for (const key in this._skeletons) {
-      const skel = this._skeletons[key].skeleton;
-      const newSkin = new this._spine.Skin('_');
+    try {
+      this._resetParameterInfluence();
       this._activeSkins = new Set(names);
-      for (const n of names) {
-        const s = skel.data.findSkin(n);
-        if (s) newSkin.addSkin(s);
+      for (const skelSet of this._allSkeletonSets()) {
+        for (const key in skelSet) {
+          const skel = skelSet[key].skeleton;
+          const newSkin = new this._spine.Skin('_');
+          for (const n of names) {
+            const s = skel.data.findSkin(n);
+            if (s) newSkin.addSkin(s);
+          }
+          skel.setSkin(newSkin);
+          setToSetupPose(skel);
+          skelSet[key].state.apply(skel);
+          skel.updateWorldTransform(2);
+        }
       }
-      skel.setSkin(newSkin);
-      setToSetupPose(skel);
-      this._skeletons[key].state.apply(skel);
-      skel.updateWorldTransform(2);
-    }
-    this._syncAllHiddenAttachments();
-    if (this._paused) {
-      this.render(0);
+      this._syncAllHiddenAttachments();
+      if (this._paused) {
+        this.render(0);
+      }
+    } catch (err) {
+      logError('SpineRenderer', 'applySkins', err, { names });
     }
   }
 
@@ -2570,9 +2988,12 @@ export class SpineRendererBase extends BaseRenderer {
     if (checked) {
       if (this._attachmentsCache[compositeKey]) {
         delete this._attachmentsCache[compositeKey];
-        const skeleton = skelEntry.skeleton;
-        setToSetupPose(skeleton);
-        if (skelEntry.state) skelEntry.state.apply(skeleton);
+        for (const skelSet of this._allSkeletonSets()) {
+          const entry = skelSet[skeletonId];
+          if (!entry?.skeleton) continue;
+          setToSetupPose(entry.skeleton);
+          if (entry.state) entry.state.apply(entry.skeleton);
+        }
       }
     } else {
       this._attachmentsCache[compositeKey] = [slotIndex, name, skeletonId];
@@ -2589,16 +3010,18 @@ export class SpineRendererBase extends BaseRenderer {
 
 
   _syncAllHiddenAttachments() {
-    for (const key in this._skeletons) {
-      const skeleton = this._skeletons[key].skeleton;
-      for (const compositeKey in this._attachmentsCache) {
-        const entry = this._attachmentsCache[compositeKey];
-        const [idx, name, cachedSkelId] = entry;
-        if (String(cachedSkelId || '0') === String(key)) {
-          const slot = skeleton.slots[idx];
-          const att = getSlotAttachment(slot);
-          if (att && att.name === name) {
-            setSlotAttachment(slot, null);
+    for (const skelSet of this._allSkeletonSets()) {
+      for (const key in skelSet) {
+        const skeleton = skelSet[key].skeleton;
+        for (const compositeKey in this._attachmentsCache) {
+          const entry = this._attachmentsCache[compositeKey];
+          const [idx, name, cachedSkelId] = entry;
+          if (String(cachedSkelId || '0') === String(key)) {
+            const slot = skeleton.slots[idx];
+            const att = getSlotAttachment(slot);
+            if (att && att.name === name) {
+              setSlotAttachment(slot, null);
+            }
           }
         }
       }
@@ -2606,18 +3029,30 @@ export class SpineRendererBase extends BaseRenderer {
   }
 
   seekAnimation(progress) {
+    if (!Number.isFinite(progress)) return;
     const duration = this.getAnimationDuration();
-    for (const key in this._skeletons) {
-      const { skeleton, state } = this._skeletons[key];
-      for (const entry of state.tracks) {
-        if (entry) entry.trackTime = duration * progress;
+    const targetTime = duration * progress;
+    this._sharedFrameTime = targetTime;
+    const seekSet = (skelSet, isPrimary) => {
+      for (const key in skelSet) {
+        const { skeleton, state } = skelSet[key];
+        for (const entry of state.tracks) {
+          if (entry) entry.trackTime = targetTime;
+        }
+        if (state.tracks.some(Boolean)) {
+          state.apply(skeleton);
+          if (isPrimary) this._applyParameterOverrides(key);
+          else this._applyParameterOverridesToSkeleton(skeleton, key);
+          if (typeof skeleton.time === 'number') skeleton.time = targetTime;
+          skeleton.updateWorldTransform(2);
+          this._syncHiddenAttachments(skeleton, key, isPrimary);
+        }
       }
-      if (state.tracks.some(Boolean)) {
-        state.apply(skeleton);
-        this._applyParameterOverrides(key);
-        if (typeof skeleton.time === 'number') skeleton.time = duration * progress;
-        skeleton.updateWorldTransform(2);
-      }
+    };
+    if (this._multiAnimationEnabled && this._multiInstances.length > 0) {
+      this._multiInstances.forEach((instance, idx) => seekSet(instance.skeletons, idx === 0));
+    } else {
+      seekSet(this._skeletons, true);
     }
   }
 
@@ -2625,6 +3060,11 @@ export class SpineRendererBase extends BaseRenderer {
     const state = super.getSyncState();
     state.activeSkins = this._activeSkins ? Array.from(this._activeSkins) : null;
     state.attachmentsCache = this._attachmentsCache;
+    state.baseAnimation = this._baseAnimation;
+    state.faceSyncAnimations = [...this._faceSyncAnimations];
+    state.multiAnimationEnabled = this._multiAnimationEnabled;
+    state.multiAnimations = [...this._multiAnimations];
+    state.multiAnimationLayout = this._multiAnimationLayout;
     state.skeletonBounds = {};
     for (const key in this._skeletons) {
       const entry = this._skeletons[key];
@@ -2661,9 +3101,26 @@ export class SpineRendererBase extends BaseRenderer {
           entry._ab = boundsInfo._ab;
           this._invalidatePrimary();
         } else {
-          console.warn(`[SpineRendererBase] Sync bounds for key=${key} but skeleton not loaded in skeletons:`, Object.keys(this._skeletons));
+          logWarn('SpineRenderer', 'applySyncState', `Sync bounds for key=${key} skipped: skeleton not loaded`, {
+            key,
+            loadedKeys: Object.keys(this._skeletons),
+          });
         }
       }
+    }
+    if (Array.isArray(state.faceSyncAnimations)) {
+      this._faceSyncAnimations = [...state.faceSyncAnimations];
+    }
+    if (state.multiAnimationLayout === 'grid' || state.multiAnimationLayout === 'overlay') {
+      this._multiAnimationLayout = state.multiAnimationLayout;
+    }
+    if (state.multiAnimationEnabled && Array.isArray(state.multiAnimations) && state.multiAnimations.length > 0) {
+      this._multiAnimationEnabled = true;
+      this._multiAnimations = [...state.multiAnimations];
+      this._rebuildMultiInstances(0);
+    } else if (typeof state.baseAnimation === 'string' && (state.baseAnimation || this._faceSyncAnimations.length > 0)) {
+      this._baseAnimation = state.baseAnimation;
+      this._applyTracksToSkeletonSet(this._skeletons, this._baseAnimation, this._faceSyncAnimations, 0, true);
     }
   }
 }

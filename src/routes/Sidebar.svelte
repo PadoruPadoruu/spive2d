@@ -8,8 +8,18 @@
   import { sceneIconPath } from '#lib/sceneIcons.js';
   import HoverSelect from '#lib/HoverSelect.svelte';
   import { getRendererType } from '#lib/renderer/createRenderer.js';
+  import { logError } from '#lib/errorLogger.js';
 
-  let { onSceneChange, onAnimationChange, onAnimationsChange, onExpressionChange, onSettingsClick, onSceneGridClick } = $props();
+  let {
+    onSceneChange,
+    onAnimationChange,
+    onFaceSyncChange,
+    onMultiAnimationsChange,
+    onMultiAnimationLayoutChange,
+    onExpressionChange,
+    onSettingsClick,
+    onSceneGridClick,
+  } = $props();
   let filterText = $state('');
   let sceneFilterFocused = $state(false);
   const ALPHA_MODES = [
@@ -47,9 +57,15 @@
   let propertyCategories = $state([]);
   let selectedAnimation = $state('');
   let lastSelectedAnimation = $state('');
+  // Independent Feature 1: Face Sync (layers face/expression tracks onto skeleton)
+  let faceSyncEnabled = $state(false);
+  let selectedFaceSyncAnimations = $state([]);
+  let lastSelectedFaceSyncAnimations = $state([]);
+  // Independent Feature 2: Multi-Animation Canvas Layout (renders multiple animations on the same frame)
   let multiAnimationEnabled = $state(false);
-  let selectedAnimations = $state([]);
-  let lastSelectedAnimations = $state([]);
+  let selectedMultiAnimations = $state([]);
+  let lastSelectedMultiAnimations = $state([]);
+  let multiAnimationLayout = $state('grid');
   let selectedExpression = $state('');
   let propertyScrollEl;
   let checkboxDragging = false;
@@ -73,10 +89,20 @@
     const renderer = getRenderer();
     if (!renderer) return;
     animations = renderer.getAnimations() ?? [];
-    const isValid = animations.some(a => a.value === lastSelectedAnimation);
+    const validSet = new Set(animations.map((a) => a.value));
+    const isValid = validSet.has(lastSelectedAnimation);
     if (!isValid && animations.length > 0) {
       const idleMatch = findIdleAnimation(animations);
       lastSelectedAnimation = idleMatch ? idleMatch.value : animations[0].value;
+    }
+    if (!isSpineModel) {
+      faceSyncEnabled = false;
+      selectedFaceSyncAnimations = [];
+      multiAnimationEnabled = false;
+      selectedMultiAnimations = [];
+    } else {
+      selectedFaceSyncAnimations = selectedFaceSyncAnimations.filter((v) => validSet.has(v));
+      selectedMultiAnimations = selectedMultiAnimations.filter((v) => validSet.has(v));
     }
     expressions = renderer.getExpressions() ?? null;
     if (renderer.currentFaceKey !== undefined) {
@@ -100,6 +126,11 @@
   }
 
   export function getSelectedAnimationText() {
+    if (multiAnimationEnabled && selectedMultiAnimations.length > 0) {
+      return selectedMultiAnimations
+        .map((val) => animations.find((a) => a.value === val)?.name || val)
+        .join('+');
+    }
     const anim = animations.find(a => a.value === selectedAnimation);
     return anim ? anim.name : selectedAnimation;
   }
@@ -124,17 +155,29 @@
       lastSelectedAnimation = value;
     }
     if (multiAnimationEnabled) {
-      selectedAnimations = value === '' ? [] : [value];
-      if (value !== '') lastSelectedAnimations = [value];
+      selectedMultiAnimations = value === '' ? [] : [value];
+      if (value !== '') lastSelectedMultiAnimations = [value];
     }
+  }
+
+  export function isFaceSyncEnabled() {
+    return faceSyncEnabled;
+  }
+
+  export function getSelectedFaceSyncAnimations() {
+    return selectedFaceSyncAnimations;
   }
 
   export function isMultiAnimationEnabled() {
     return multiAnimationEnabled;
   }
 
-  export function getSelectedAnimations() {
-    return selectedAnimations;
+  export function getSelectedMultiAnimations() {
+    return selectedMultiAnimations;
+  }
+
+  export function getMultiAnimationLayout() {
+    return multiAnimationLayout;
   }
 
   export function navigateAnimation(delta) {
@@ -150,9 +193,9 @@
         lastSelectedAnimation = selectedAnimation;
       }
       if (multiAnimationEnabled) {
-        selectedAnimations = selectedAnimation === '' ? [] : [selectedAnimation];
-        lastSelectedAnimations = selectedAnimations;
-        onAnimationsChange(selectedAnimations);
+        selectedMultiAnimations = selectedAnimation === '' ? [] : [selectedAnimation];
+        lastSelectedMultiAnimations = selectedMultiAnimations;
+        onMultiAnimationsChange?.(selectedMultiAnimations, { enabled: true, layout: multiAnimationLayout });
       } else {
         onAnimationChange(selectedAnimation);
       }
@@ -196,32 +239,88 @@
     onAnimationChange(value);
   }
 
+  function handleFaceSyncToggle(event) {
+    try {
+      faceSyncEnabled = !!event.currentTarget.checked;
+      if (faceSyncEnabled) {
+        const validSet = new Set(animations.map((a) => a.value));
+        selectedFaceSyncAnimations = lastSelectedFaceSyncAnimations.filter((v) => validSet.has(v));
+        onFaceSyncChange?.(selectedFaceSyncAnimations);
+      } else {
+        if (selectedFaceSyncAnimations.length > 0) {
+          lastSelectedFaceSyncAnimations = [...selectedFaceSyncAnimations];
+        }
+        selectedFaceSyncAnimations = [];
+        onFaceSyncChange?.([]);
+      }
+    } catch (err) {
+      logError('Sidebar', 'handleFaceSyncToggle', err);
+    }
+  }
+
+  function handleFaceSyncItemChange(value, checked) {
+    try {
+      selectedFaceSyncAnimations = checked
+        ? [...new Set([...selectedFaceSyncAnimations, value])]
+        : selectedFaceSyncAnimations.filter((animation) => animation !== value);
+      if (selectedFaceSyncAnimations.length > 0) {
+        lastSelectedFaceSyncAnimations = [...selectedFaceSyncAnimations];
+      }
+      onFaceSyncChange?.(selectedFaceSyncAnimations);
+    } catch (err) {
+      logError('Sidebar', 'handleFaceSyncItemChange', err, { value, checked });
+    }
+  }
+
   function handleMultiAnimationToggle(event) {
-    multiAnimationEnabled = event.target.checked;
-    if (multiAnimationEnabled) {
-      const initial = selectedAnimation || lastSelectedAnimation || animations[0]?.value || '';
-      selectedAnimations = initial ? [initial] : [];
-      if (selectedAnimations.length) lastSelectedAnimations = [...selectedAnimations];
-      onAnimationsChange(selectedAnimations);
-    } else {
-      selectedAnimation = selectedAnimations[0] || lastSelectedAnimations[0] || '';
-      if (selectedAnimation) lastSelectedAnimation = selectedAnimation;
-      onAnimationChange(selectedAnimation);
+    try {
+      multiAnimationEnabled = !!event.currentTarget.checked;
+      if (multiAnimationEnabled) {
+        const validSet = new Set(animations.map((a) => a.value));
+        const restored = lastSelectedMultiAnimations.filter((v) => validSet.has(v));
+        if (restored.length > 0) {
+          selectedMultiAnimations = restored;
+        } else {
+          const initial = selectedAnimation || lastSelectedAnimation || animations[0]?.value || '';
+          selectedMultiAnimations = initial ? [initial] : [];
+        }
+        if (selectedMultiAnimations.length > 0) {
+          lastSelectedMultiAnimations = [...selectedMultiAnimations];
+        }
+        onMultiAnimationsChange?.(selectedMultiAnimations, { enabled: true, layout: multiAnimationLayout });
+      } else {
+        selectedAnimation = selectedMultiAnimations[0] || lastSelectedMultiAnimations[0] || lastSelectedAnimation || '';
+        if (selectedAnimation) lastSelectedAnimation = selectedAnimation;
+        onMultiAnimationsChange?.([], { enabled: false, layout: multiAnimationLayout });
+        onAnimationChange(selectedAnimation);
+      }
+    } catch (err) {
+      logError('Sidebar', 'handleMultiAnimationToggle', err);
     }
   }
 
   function handleMultiAnimationChange(value, checked) {
-    selectedAnimations = checked
-      ? [...selectedAnimations, value]
-      : selectedAnimations.filter(animation => animation !== value);
-    if (selectedAnimations.length > 0) {
-      lastSelectedAnimations = [...selectedAnimations];
-      selectedAnimation = selectedAnimations[0];
-      lastSelectedAnimation = selectedAnimation;
-    } else {
-      selectedAnimation = '';
+    try {
+      selectedMultiAnimations = checked
+        ? [...new Set([...selectedMultiAnimations, value])]
+        : selectedMultiAnimations.filter((animation) => animation !== value);
+      if (selectedMultiAnimations.length > 0) {
+        lastSelectedMultiAnimations = [...selectedMultiAnimations];
+        selectedAnimation = selectedMultiAnimations[0];
+        lastSelectedAnimation = selectedAnimation;
+      } else {
+        selectedAnimation = '';
+      }
+      onMultiAnimationsChange?.(selectedMultiAnimations, { enabled: true, layout: multiAnimationLayout });
+    } catch (err) {
+      logError('Sidebar', 'handleMultiAnimationChange', err, { value, checked });
     }
-    onAnimationsChange(selectedAnimations);
+  }
+
+  function handleMultiAnimationLayoutChange(mode) {
+    if (mode !== 'grid' && mode !== 'overlay') return;
+    multiAnimationLayout = mode;
+    onMultiAnimationLayoutChange?.(mode);
   }
 
   function selectExpression(value) {
@@ -270,19 +369,19 @@
 
   function handleResetAnimation() {
     if (multiAnimationEnabled) {
-      if (selectedAnimations.length > 0) {
-        lastSelectedAnimations = [...selectedAnimations];
-        selectedAnimations = [];
+      if (selectedMultiAnimations.length > 0) {
+        lastSelectedMultiAnimations = [...selectedMultiAnimations];
+        selectedMultiAnimations = [];
         selectedAnimation = '';
       } else {
-        selectedAnimations = lastSelectedAnimations.filter(value => animations.some(anim => anim.value === value));
-        if (selectedAnimations.length === 0) {
+        selectedMultiAnimations = lastSelectedMultiAnimations.filter(value => animations.some(anim => anim.value === value));
+        if (selectedMultiAnimations.length === 0) {
           const fallback = lastSelectedAnimation || animations[0]?.value || '';
-          selectedAnimations = fallback ? [fallback] : [];
+          selectedMultiAnimations = fallback ? [fallback] : [];
         }
-        selectedAnimation = selectedAnimations[0] || '';
+        selectedAnimation = selectedMultiAnimations[0] || '';
       }
-      onAnimationsChange(selectedAnimations);
+      onMultiAnimationsChange?.(selectedMultiAnimations, { enabled: true, layout: multiAnimationLayout });
       return;
     }
     if (selectedAnimation !== '') {
@@ -302,13 +401,17 @@
     saveSetting('spive2d_alpha_mode', appState.alphaMode);
     const renderer = getRenderer();
     if (renderer && renderer.setAlphaMode) {
-      await renderer.setAlphaMode(appState.alphaMode);
-      refreshProperties();
-      if (animations.length > 0) {
-        if (!animations.some(a => a.value === selectedAnimation)) {
-          selectedAnimation = animations[0].value;
+      try {
+        await renderer.setAlphaMode(appState.alphaMode);
+        refreshProperties();
+        if (animations.length > 0 && !multiAnimationEnabled) {
+          if (!animations.some(a => a.value === selectedAnimation)) {
+            selectedAnimation = animations[0].value;
+          }
+          onAnimationChange(selectedAnimation);
         }
-        onAnimationChange(selectedAnimation);
+      } catch (err) {
+        logError('Sidebar', 'handleAlphaModeChange', err, { value });
       }
     }
   }
@@ -543,14 +646,50 @@
   </div>
 
   {#if multiAnimationEnabled}
-    <div class="multi-animation-list" aria-label={t('multiAnimationOptions')}>
-      {#each animations as anim (anim.value)}
-        <label>
-          <input type="checkbox" checked={selectedAnimations.includes(anim.value)}
-                 onchange={(event) => handleMultiAnimationChange(anim.value, event.currentTarget.checked)} />
-          <span>{anim.name}</span>
-        </label>
-      {/each}
+    <div class="animation-panel multi-animation-panel" aria-label={t('multiAnimationOptions')}>
+      <div class="animation-panel-header">
+        <span class="animation-panel-title">{t('multiAnimation')}</span>
+        <div class="layout-mode-group" role="radiogroup" aria-label={t('multiAnimationLayout')}>
+          <label class:active={multiAnimationLayout === 'grid'}>
+            <input type="radio" name="multiAnimationLayout" value="grid"
+                   checked={multiAnimationLayout === 'grid'}
+                   onchange={() => handleMultiAnimationLayoutChange('grid')} />
+            <span>{t('layoutGrid')}</span>
+          </label>
+          <label class:active={multiAnimationLayout === 'overlay'}>
+            <input type="radio" name="multiAnimationLayout" value="overlay"
+                   checked={multiAnimationLayout === 'overlay'}
+                   onchange={() => handleMultiAnimationLayoutChange('overlay')} />
+            <span>{t('layoutOverlay')}</span>
+          </label>
+        </div>
+      </div>
+      <div class="animation-check-list">
+        {#each animations as anim (anim.value)}
+          <label>
+            <input type="checkbox" checked={selectedMultiAnimations.includes(anim.value)}
+                   onchange={(event) => handleMultiAnimationChange(anim.value, event.currentTarget.checked)} />
+            <span>{anim.name}</span>
+          </label>
+        {/each}
+      </div>
+    </div>
+  {/if}
+
+  {#if faceSyncEnabled}
+    <div class="animation-panel face-sync-panel" aria-label={t('faceSyncOptions')}>
+      <div class="animation-panel-header">
+        <span class="animation-panel-title">{t('faceSync')}</span>
+      </div>
+      <div class="animation-check-list">
+        {#each animations as anim (anim.value)}
+          <label>
+            <input type="checkbox" checked={selectedFaceSyncAnimations.includes(anim.value)}
+                   onchange={(event) => handleFaceSyncItemChange(anim.value, event.currentTarget.checked)} />
+            <span>{anim.name}</span>
+          </label>
+        {/each}
+      </div>
     </div>
   {/if}
 
@@ -572,6 +711,19 @@
     </div>
   {/if}
 
+  {#if isSpineModel && propertyCategories.includes('attachments')}
+    <div class="spine-feature-toggles">
+      <label class="feature-toggle" title={t('faceSyncHint')}>
+        <input type="checkbox" checked={faceSyncEnabled} onchange={handleFaceSyncToggle} />
+        <span>{t('faceSync')}</span>
+      </label>
+      <label class="feature-toggle" title={t('multiAnimationHint')}>
+        <input type="checkbox" checked={multiAnimationEnabled} onchange={handleMultiAnimationToggle} />
+        <span>{t('multiAnimation')}</span>
+      </label>
+    </div>
+  {/if}
+
   {#if propertyCategories.length > 0}
     <div class="property-header">
       <div id="propertySelector" class="property-categories" role="radiogroup">
@@ -583,12 +735,6 @@
           </label>
         {/each}
       </div>
-      {#if isSpineModel && propertyCategories.includes('attachments')}
-        <label class="multi-animation-toggle" title={t('multiAnimationHint')}>
-          <input type="checkbox" checked={multiAnimationEnabled} onchange={handleMultiAnimationToggle} />
-          <span>{t('multiAnimation')}</span>
-        </label>
-      {/if}
       {#if appState.propertyCategory !== 'skins'}
         <button id="resetOverridesBtn" onclick={handleResetOverrides} title={t('resetState')}>
           <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="16" height="16" fill="currentColor">
@@ -861,7 +1007,17 @@
     gap: 8px;
   }
 
-  .multi-animation-toggle {
+  .spine-feature-toggles {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px;
+    padding: 4px 0;
+    color: var(--text-color);
+    text-shadow: var(--text-shadow);
+  }
+
+  .feature-toggle {
     display: inline-flex;
     align-items: center;
     gap: 4px;
@@ -870,33 +1026,85 @@
     user-select: none;
   }
 
-  .multi-animation-toggle input {
+  .feature-toggle input {
     margin: 0;
     cursor: pointer;
   }
 
-  .multi-animation-list {
+  .animation-panel {
     display: flex;
     flex-direction: column;
     gap: 4px;
-    max-height: 150px;
-    overflow-y: auto;
     padding: 6px 8px;
     border: var(--border-color);
     border-radius: 6px;
     background: var(--sidebar-color);
+    margin-top: 4px;
   }
 
-  .multi-animation-list label {
+  .animation-panel-header {
     display: flex;
     align-items: center;
+    justify-content: space-between;
     gap: 6px;
-    min-width: 0;
+    padding-bottom: 4px;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.12);
+  }
+
+  .animation-panel-title {
+    font-weight: 600;
+    color: var(--text-color);
+    text-shadow: var(--text-shadow);
+    white-space: nowrap;
+  }
+
+  .layout-mode-group {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }
+
+  .layout-mode-group label {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    padding: 1px 6px;
+    border-radius: 4px;
+    border: 1px solid rgba(255, 255, 255, 0.18);
+    font-size: 0.88em;
+    color: var(--text-color);
     cursor: pointer;
     user-select: none;
   }
 
-  .multi-animation-list span {
+  .layout-mode-group label.active {
+    background: rgba(255, 255, 255, 0.22);
+    border-color: rgba(255, 255, 255, 0.45);
+  }
+
+  .layout-mode-group input {
+    display: none;
+  }
+
+  .animation-check-list {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    max-height: 135px;
+    overflow-y: auto;
+  }
+
+  .animation-check-list label {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    color: var(--text-color);
+    cursor: pointer;
+    user-select: none;
+  }
+
+  .animation-check-list span {
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;

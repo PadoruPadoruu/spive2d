@@ -17,6 +17,7 @@ import {
 } from './exportUtils.js';
 import ExporterWorker from './exporter.worker.js?worker';
 import PngEncoderWorker from './pngEncoder.worker.js?worker';
+import { logError } from './errorLogger.js';
 
 const RECORDING_BITRATE = 12000000;
 const RECORDING_FRAME_RATE = 60;
@@ -140,7 +141,7 @@ export async function exportImage(sceneText, animationName) {
     await downloadCanvas(tempCanvas, sceneText, animationName);
     exportQueue.updateStatus(taskId, 'completed');
   } catch (err) {
-    console.error('Failed to export image:', err);
+    logError('Exporter', 'exportImage', err, { sceneText, animationName });
     showNotification(`${t('exportError')}: ${err?.message || err}`, 'error');
     exportQueue.updateStatus(taskId, 'error');
   }
@@ -203,7 +204,7 @@ async function prepareExportContext(taskId, baseFilename, WorkerClass) {
       alphaMode: activeRenderer?.getEffectiveAlphaMode?.() || appState.alphaMode
     };
   } catch (err) {
-    console.error('Failed to prepare export:', err);
+    logError('Exporter', 'prepareExportContext', err, { baseFilename });
     worker?.terminate();
     showNotification(`${t('exportError')}: ${err?.message || err}`, 'error');
     exportQueue.updateStatus(taskId, 'error');
@@ -306,14 +307,14 @@ export async function exportAnimation(sceneText, animationName, animationValue, 
           exportQueue.updateProgress(taskId, 100);
           exportQueue.updateStatus(taskId, 'completed');
         } catch (err) {
-          console.error('Failed to write video:', err);
+          logError('Exporter', 'writeVideo', err, { baseFilename });
           exportQueue.updateStatus(taskId, 'error');
         } finally {
           worker.terminate();
         }
         break;
       case 'ERROR':
-        console.error('Worker error:', e.data.error);
+        logError('Exporter', 'videoWorker', new Error(String(e.data.error)), { baseFilename });
         showNotification(`${t('exportError') || 'Export error'}: ${e.data.error}`, 'error');
         exportQueue.updateStatus(taskId, 'error');
         worker.terminate();
@@ -447,7 +448,7 @@ export async function exportImageSequence(targetDir, sceneText, animationName, a
         }
         break;
       case 'ERROR':
-        console.error('Export error:', data.error);
+        logError('Exporter', 'pngSequenceWorker', new Error(String(data.error)), { sceneText, animationName });
         showNotification(`${t('exportError')}: ${data.error}`, 'error');
         exportQueue.updateStatus(taskId, 'error');
         worker.terminate();

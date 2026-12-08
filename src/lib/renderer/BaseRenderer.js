@@ -57,11 +57,25 @@ export class BaseRenderer {
   async setAnimation(value) {
   }
 
+  async setFaceSyncAnimations(values) {
+  }
+
+  async setMultiAnimations(values, options = {}) {
+    await this.setAnimation(Array.isArray(values) ? (values[0] || '') : '');
+  }
+
+  setMultiAnimationLayout(mode) {
+  }
+
   async setAnimations(values) {
-    await this.setAnimation(values[0] || '');
+    await this.setAnimation(Array.isArray(values) ? (values[0] || '') : '');
   }
 
   async triggerInteraction(hitAreaName = '') {
+  }
+
+  getInteractionScript() {
+    return null;
   }
 
   getInteractionCoordinatesAt(clientX, clientY) {

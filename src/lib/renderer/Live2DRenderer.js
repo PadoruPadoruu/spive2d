@@ -34,6 +34,8 @@ import { createSorter, findIdleAnimation } from '../utils.js';
 import { toTriangles, toTriangleUvs, alphaMapOf, sampleAlpha, meshAlphaAt, PICK_ALPHA_THRESHOLD } from '../pick.js';
 import { showNotification } from '../notificationStore.svelte.js';
 import { appState } from '../appState.svelte.js';
+import { logError, logWarn } from '../errorLogger.js';
+import { buildCubismInteractionScript } from '../interactionScript.js';
 
 const sortByText = createSorter(item => item.name);
 const sortById = createSorter(item => item.id);
@@ -139,6 +141,8 @@ export class Live2DRenderer extends BaseRenderer {
   #clickStartPos = null;
   #interactionToken = 0;
   #interactionTargetTrace = null;
+  #interactionScript = null;
+  #modelName = '';
   //TODO: Consider adding a mechanism to cancel pending async operations when disposed, to avoid potential memory leaks or unexpected behavior.
 
   constructor(isExport = false) {
@@ -295,11 +299,17 @@ export class Live2DRenderer extends BaseRenderer {
         }
       }
       model._spive2dSpeed = this.#speed;
+      this.#modelName = scene?.name || '';
+      this.#interactionScript = buildCubismInteractionScript(model, {
+        partIds: this.#partIds,
+        drawableIds: this.#drawableIds,
+        modelName: this.#modelName,
+      });
       this.#hideMaskMosaicDrawables();
       this.#setupDrawableOpacitiesProxy();
     } catch (err) {
-      showNotification("Live2DRenderer Error: " + (err.message || err), 'error');
-      console.error(err);
+      logError('Live2DRenderer', 'load', err, { dirName, scene: scene?.name });
+      showNotification("Live2DRenderer Error: " + (err?.message || err), 'error');
     }
   }
 
@@ -397,6 +407,8 @@ export class Live2DRenderer extends BaseRenderer {
     this.#opacities = null;
     this.#resetParameterInfluence();
     this.#pickTextures = null;
+    this.#interactionScript = null;
+    this.#interactionTargetTrace = null;
     if (this.#renderTexture) {
       this.#renderTexture.destroy(true);
       this.#renderTexture = null;
@@ -578,7 +590,7 @@ export class Live2DRenderer extends BaseRenderer {
             });
           }
         } catch (e) {
-          console.error(`Failed to load motion ${groupName},${i}:`, e);
+          logWarn('Live2DRenderer', 'filterAnimations', e, { groupName, index: i });
         }
       }
     };
@@ -606,7 +618,7 @@ export class Live2DRenderer extends BaseRenderer {
         if (this.#disposed || !this.#model || !this.#model.internalModel) return [];
         if (getLive2DMotionDuration(motion) > 0) return [candidate];
       } catch (e) {
-        console.error(`Failed to load motion ${groupName},${index}:`, e);
+        logWarn('Live2DRenderer', 'findThumbnailAnimation', e, { groupName, index });
       }
     }
     return [];
@@ -642,14 +654,19 @@ export class Live2DRenderer extends BaseRenderer {
       }
       return;
     }
-    const [group, index] = value.split(',');
-    this.#currentMotion = { group, index: Number(index) };
+    const [group, index] = String(value).split(',');
+    const motionIndex = Number(index);
+    if (!group || !Number.isFinite(motionIndex)) {
+      logWarn('Live2DRenderer', 'setAnimation', 'Invalid animation value format', { value });
+      return;
+    }
+    this.#currentMotion = { group, index: motionIndex };
     this.#cubism2ElapsedMS = 0;
     this.#cubism2TimeSeconds = 0;
     try {
-      await this.#model.motion(group, Number(index), 3);
+      await this.#model.motion(group, motionIndex, 3);
     } catch (e) {
-      console.error('Failed to set animation:', e);
+      logError('Live2DRenderer', 'setAnimation', e, { value, group, index: motionIndex });
     }
   }
 
@@ -668,69 +685,92 @@ export class Live2DRenderer extends BaseRenderer {
     ];
   }
 
- // --- Hit Testing & Gesture Interaction ---
+  getInteractionScript() {
+    if (!this.#interactionScript && this.#model) {
+      this.#interactionScript = buildCubismInteractionScript(this.#model, {
+        partIds: this.#partIds,
+        drawableIds: this.#drawableIds,
+        modelName: this.#modelName,
+      });
+    }
+    return this.#interactionScript;
+  }
+
+  // --- Hit Testing & Gesture Interaction ---
   hitTest(clientX, clientY) {
     if (!this.#model || this.#isExport || !this.#app) return [];
-    
-    // 1. Convert screen coordinates to canvas-local space
-    const canvas = this.#canvas;
-    const rect = canvas.getBoundingClientRect();
-    const x = clientX - rect.left;
-    const y = clientY - rect.top;
+    try {
+      // 1. Convert screen coordinates to canvas-local space
+      const canvas = this.#canvas;
+      const rect = canvas.getBoundingClientRect();
+      const x = clientX - rect.left;
+      const y = clientY - rect.top;
 
-    // 2. Map canvas point to PIXI world/stage space
-    const stagePoint = new PIXI.Point();
-    if (this.#app.stage?.toLocal) {
-      this.#app.stage.toLocal(new PIXI.Point(x, y), undefined, stagePoint);
-    } else {
-      stagePoint.set(x, y);
+      // 2. Map canvas point to PIXI world/stage space
+      const stagePoint = new PIXI.Point();
+      if (this.#app.stage?.toLocal) {
+        this.#app.stage.toLocal(new PIXI.Point(x, y), undefined, stagePoint);
+      } else {
+        stagePoint.set(x, y);
+      }
+
+      // 3. Convert stage coordinates into model coordinate space
+      const modelPoint = new PIXI.Point();
+      this.#model.toModelPosition(stagePoint, modelPoint);
+
+      // 4. Test against defined Live2D HitAreas
+      const hits = this.#model.hitTest(modelPoint.x, modelPoint.y);
+      console.debug(`[Live2DRenderer] Hit test at (${clientX}, ${clientY}) -> model space (${modelPoint.x.toFixed(2)}, ${modelPoint.y.toFixed(2)}), hits:`, hits);
+      return hits || [];
+    } catch (err) {
+      logError('Live2DRenderer', 'hitTest', err, { clientX, clientY }, { dedupeMs: 3000 });
+      return [];
     }
-
-    // 3. Convert stage coordinates into model coordinate space
-    const modelPoint = new PIXI.Point();
-    this.#model.toModelPosition(stagePoint, modelPoint);
-
-    // 4. Test against defined Live2D HitAreas
-    const hits = this.#model.hitTest(modelPoint.x, modelPoint.y);
-    console.debug(`[Live2DRenderer] Hit test at (${clientX}, ${clientY}) -> model space (${modelPoint.x.toFixed(2)}, ${modelPoint.y.toFixed(2)}), hits:`, hits);
-    return hits || [];
   }
 
   getInteractionTargetAt(clientX, clientY) {
     this.#interactionTargetTrace = null;
-    const hitAreas = this.hitTest(clientX, clientY);
-    if (hitAreas.length > 0) {
-      this.#interactionTargetTrace = { target: hitAreas[0], source: 'authored-hit-area' };
-      return hitAreas[0];
-    }
     if (!this.#model || this.#isExport) return '';
+    try {
+      const script = this.getInteractionScript();
+      if (!script) return '';
 
-    const rect = this.#canvas.getBoundingClientRect();
-    const x = clientX - rect.left;
-    const y = clientY - rect.top;
-    const parts = this.#pickShapes(x, y, 'parts');
-    const drawables = this.#pickShapes(x, y, 'drawables');
-    const definitions = this.#model.internalModel?.motionManager?.definitions || {};
-    for (const target of [...parts, ...drawables]) {
-      if (target.name && this.#findHitMotions(target.name, definitions).length > 0) {
-        this.#interactionTargetTrace = {
-          target: target.name,
-          source: target.id?.startsWith('part:') ? 'named-part' : 'named-drawable',
-        };
-        return target.name;
+      const hitAreas = this.hitTest(clientX, clientY);
+      for (const hitArea of hitAreas) {
+        if (hitArea && script.findAnimations(hitArea, 'authored-hit-area').length > 0) {
+          this.#interactionTargetTrace = { target: hitArea, source: 'authored-hit-area' };
+          return hitArea;
+        }
       }
-    }
+      if (hitAreas.length > 0) {
+        this.#interactionTargetTrace = { target: hitAreas[0], source: 'authored-hit-area' };
+        return hitAreas[0];
+      }
 
-    const bounds = this.#model.getBounds();
-    //TODO: more parsing on each of the model's hit areas to determine which vertical zone the click falls into, if any.
-    if (!(bounds.height > 0) || clientY < bounds.y || clientY > bounds.y + bounds.height) return '';
-    const verticalPosition = (clientY - bounds.y) / bounds.height;
-    //Todo: master list of all possible vertical zones and their corresponding hit areas, to allow for more accurate matching.
-    var zone_list = [];
-    const zone = verticalPosition < 0.38 ? 'head' : verticalPosition < 0.72 ? 'body' : 'lowerbody';
-    if (this.#findHitMotions(zone, definitions).length === 0) return '';
-    this.#interactionTargetTrace = { target: zone, source: 'vertical-zone' };
-    return zone;
+      const rect = this.#canvas.getBoundingClientRect();
+      const x = clientX - rect.left;
+      const y = clientY - rect.top;
+      const parts = this.#pickShapes(x, y, 'parts');
+      const drawables = this.#pickShapes(x, y, 'drawables');
+      for (const target of [...parts, ...drawables]) {
+        const source = target.id?.startsWith('part:') ? 'named-part' : 'named-drawable';
+        if (target.name && script.findAnimations(target.name, source).length > 0) {
+          this.#interactionTargetTrace = { target: target.name, source };
+          return target.name;
+        }
+      }
+
+      const bounds = this.#model.getBounds();
+      if (!(bounds.height > 0) || clientY < bounds.y || clientY > bounds.y + bounds.height) return '';
+      const verticalPosition = (clientY - bounds.y) / bounds.height;
+      const zone = script.resolveZone(verticalPosition);
+      if (!zone) return '';
+      this.#interactionTargetTrace = { target: zone.key, source: 'dynamic-zone' };
+      return zone.key;
+    } catch (err) {
+      logError('Live2DRenderer', 'getInteractionTargetAt', err, { clientX, clientY }, { dedupeMs: 3000 });
+      return '';
+    }
   }
 
   getInteractionCoordinatesAt(clientX, clientY) {
@@ -758,18 +798,24 @@ export class Live2DRenderer extends BaseRenderer {
   applyInteractionDrag(screenX, screenY) {
     this.#queuePhysicsDrag(screenX, screenY, true);
   }
-  
+
   async triggerInteraction(hitAreaName = '') {
     if (!this.#model || !this.#model.internalModel?.motionManager) return;
-    const motionManager = this.#model.internalModel.motionManager;
-    const definitions = motionManager.definitions || {};
-    const motions = this.#findHitMotions(hitAreaName, definitions);
-    if (motions.length === 0) return;
-    const interactionToken = ++this.#interactionToken;
-
-    const { group, index: motionIndex } = motions[0];
-
     try {
+      const script = this.getInteractionScript();
+      if (!script) return;
+      const sourceHint = this.#interactionTargetTrace?.target === hitAreaName
+        ? this.#interactionTargetTrace.source
+        : 'direct-call';
+      const resolved = script.nextAnimationFor(hitAreaName, sourceHint);
+      if (!resolved?.selected) return;
+
+      const { binding, selected, candidates } = resolved;
+      const { group, index: motionIndex } = selected;
+      const motionManager = this.#model.internalModel.motionManager;
+      const definitions = motionManager.definitions || {};
+      const interactionToken = ++this.#interactionToken;
+
       await this.#model.motion(group, motionIndex, 3);
       this.#currentMotion = { group, index: motionIndex };
       if (appState.logInteractionAnimations) {
@@ -777,137 +823,67 @@ export class Live2DRenderer extends BaseRenderer {
         console.info('[Spive2D Interaction]', {
           renderer: 'Live2D',
           target: hitAreaName,
-          targetSource: this.#interactionTargetTrace?.target === hitAreaName
-            ? this.#interactionTargetTrace.source
-            : 'direct-call',
-          normalizedTarget: motions[0].normalizedTarget,
-          matchedAliases: motions[0].matchedAliases,
-          matchingAnimations: motions.map(({ group: candidateGroup, index, matchedAliases }) => {
-            const candidate = definitions[candidateGroup]?.[index];
-            return {
-              name: candidate?.file || candidate?.File || `${candidateGroup}[${index}]`,
-              group: candidateGroup,
-              index,
-              matchedAliases,
-            };
-          }),
+          targetSource: sourceHint,
+          bindingId: binding.id,
+          normalizedTarget: binding.normalizedTarget,
+          tokens: binding.tokens,
+          matchReason: selected.matchReason,
+          score: selected.score,
+          matchedTokens: selected.matchedTokens,
+          matchingAnimations: candidates.map((candidate) => ({
+            name: candidate.file || candidate.name || `${candidate.group}[${candidate.index}]`,
+            group: candidate.group,
+            index: candidate.index,
+            score: candidate.score,
+            matchReason: candidate.matchReason,
+            matchedTokens: candidate.matchedTokens,
+          })),
           selectedAnimation: {
-            name: entry?.file || entry?.File || `${group}[${motionIndex}]`,
+            name: entry?.file || entry?.File || selected.name || `${group}[${motionIndex}]`,
             group,
             index: motionIndex,
           },
         });
       }
-      await this.#queueIdleAfterMotion(group, motionIndex, interactionToken);
+      await this.#queueIdleAfterMotion(group, motionIndex, interactionToken, selected.postfixNumber ?? null);
     } catch (err) {
-      console.error('[Spive2D Motion] Failed to play motion:', err);
+      logError('Live2DRenderer', 'triggerInteraction', err, { hitAreaName });
     }
   }
 
-  #findHitMotions(hitAreaName, definitions) {
-    if (/^(?:ArtMesh|Part)\d+$/i.test(String(hitAreaName).trim())) return [];
-    const normalize = (value, stripInteractionPrefix = false) => {
-      let name = String(value || '').split(/[\\/]/).pop() || '';
-      name = name.replace(/\.motion\d*\.json$/i, '').toLowerCase();
-      name = name.replace(/_(kr|en|jp|ja|cn|zh)$/i, '');
-      if (stripInteractionPrefix) {
-        name = name.replace(/^(hit_?area|artmesh|part)[\s_-]*/i, '');
-      } else {
-        name = name.replace(/^(tap|touch|flick|gesture)[\s_-]*/i, '');
-      }
-      return name.replace(/[^a-z0-9]/g, '');
-    };
-    const hitName = normalize(hitAreaName, true);
-    if (!hitName) return [];
-    const hitNames = new Set([hitName]);
-    //TODO: more alias with a dynmaic list
-    if (/(head|face|hair|eye|nose|brow)/.test(hitName)) {
-      for (const name of ['head', 'face', 'hair', 'eye', 'nose', 'brow']) hitNames.add(name);
-    }
-    if (/(body|chest|xiong|waist|torso|shoulder)/.test(hitName)) {
-      for (const name of ['body', 'chest', 'xiong', 'waist', 'torso', 'shoulder']) hitNames.add(name);
-    }
-    if (/hand/.test(hitName)) hitNames.add('hand');
-    if (/(lowerbody|downbody|leg|hip|ass|thigh)/.test(hitName)) {
-      for (const name of ['lowerbody', 'downbody', 'leg', 'hip', 'ass', 'thigh']) hitNames.add(name);
-    }
-
-    const candidates = [];
-    for (const [group, entries] of Object.entries(definitions)) {
-      for (let index = 0; index < (entries?.length || 0); index++) {
-        const entry = entries[index];
-        const fileName = entry?.file || entry?.File || '';
-        const normalizedGroup = normalize(group);
-        const normalizedFile = normalize(fileName);
-        if (!normalizedGroup && !normalizedFile) continue;
-        if (`${normalizedGroup} ${normalizedFile}`.includes('idle')) continue;
-        const names = [normalizedGroup, normalizedFile].filter(Boolean);
-        const matchedAliases = [...hitNames].filter(hit =>
-          names.some(name =>
-            name === hit
-            || (name.startsWith(hit) && /^\d+$/.test(name.slice(hit.length)))
-            || (hit.startsWith(name) && name.length >= 4)
-          )
-        );
-        if (matchedAliases.length > 0) {
-          candidates.push({ group, index, normalizedTarget: hitName, matchedAliases });
-        }
-      }
-    }
-    return candidates;
+  #findHitMotions(hitAreaName) {
+    const script = this.getInteractionScript();
+    return script ? script.findAnimations(hitAreaName) : [];
   }
 
-  async #queueIdleAfterMotion(targetGroup, motionIndex, interactionToken) {
+  async #queueIdleAfterMotion(targetGroup, motionIndex, interactionToken, targetPostfix = null) {
     if (interactionToken !== this.#interactionToken || this.#disposed || !this.#model) return;
 
     const motionManager = this.#model.internalModel?.motionManager;
-    const definitions = motionManager?.definitions || {};
-    const targetMotion = await motionManager.loadMotion(targetGroup, motionIndex).catch(() => null);
+    const targetMotion = await motionManager.loadMotion(targetGroup, motionIndex).catch((err) => {
+      logWarn('Live2DRenderer', 'queueIdleAfterMotion', err, { targetGroup, motionIndex });
+      return null;
+    });
     const durationSeconds = targetMotion ? getLive2DMotionDuration(targetMotion) : 0;
     if (durationSeconds > 0) {
       await new Promise(resolve => setTimeout(resolve, (durationSeconds * 1000) / Math.max(0.01, this.#speed)));
     }
     if (interactionToken !== this.#interactionToken || this.#disposed || !this.#model) return;
 
-    const motionBaseName = (entry, fallback) => String(entry?.file || entry?.File || fallback)
-      .split(/[\\/]/).pop()
-      .replace(/\.motion\d*\.json$/i, '')
-      .replace(/_(kr|en|jp|ja|cn|zh)$/i, '');
-    const targetEntry = definitions[targetGroup]?.[motionIndex];
-    const targetName = motionBaseName(targetEntry, targetGroup);
-    const targetPostfix = targetName.match(/(\d+)$/)?.[1];
-    const idleMotions = [];
-    for (const [group, entries] of Object.entries(definitions)) {
-      for (let index = 0; index < (entries?.length || 0); index++) {
-        const entry = entries[index];
-        const name = motionBaseName(entry, group);
-        const idleMatch = name.match(/^(?:idle|wait)(?:[_-]?(\d+))?$/i);
-        const groupIdleMatch = group.match(/^(?:idle|wait)(?:[_-]?(\d+))?$/i);
-        if (idleMatch || groupIdleMatch) {
-          idleMotions.push({
-            group,
-            index,
-            postfix: idleMatch?.[1] ?? groupIdleMatch?.[1] ?? null,
-            isDefault: !(idleMatch?.[1] ?? groupIdleMatch?.[1]),
-          });
-        }
-      }
-    }
-    if (idleMotions.length === 0) return;
+    const script = this.getInteractionScript();
+    const idleMotion = script?.findNextIdle(targetPostfix) || null;
+    if (!idleMotion) return;
 
-    const nextPostfix = targetPostfix === undefined ? null : String(Number(targetPostfix) + 1);
-    const idleMotion = (nextPostfix && idleMotions.find(item => item.postfix === nextPostfix))
-      || idleMotions.find(item => item.isDefault)
-      || idleMotions[0];
-    const idleMotion_prefix = idleMotion.postfix ? `${idleMotion.group}_${idleMotion.postfix}` : idleMotion.group;
-    //TODO: prefix is used when 
     try {
       await this.#model.motion(idleMotion.group, idleMotion.index, 3);
       if (interactionToken === this.#interactionToken) {
         this.#currentMotion = { group: idleMotion.group, index: idleMotion.index };
       }
     } catch (err) {
-      console.error('[Spive2D Motion] Failed to return to idle:', err);
+      logError('Live2DRenderer', 'queueIdleAfterMotion', err, {
+        idleGroup: idleMotion.group,
+        idleIndex: idleMotion.index,
+      });
     }
   }
 
@@ -1360,73 +1336,70 @@ export class Live2DRenderer extends BaseRenderer {
   getHitAreas() {
     const internalModel = this.#model?.internalModel;
     if (!internalModel || this.#isExport) return [];
-    const map = this.#screenMapper();
-    const point = [0, 0];
-    const mapVertices = vertices => {
-      const out = new Float32Array(vertices.length);
-      for (let i = 0; i + 1 < vertices.length; i += 2) {
-        map(vertices[i], vertices[i + 1], point);
-        out[i] = point[0];
-        out[i + 1] = point[1];
+    try {
+      const script = this.getInteractionScript();
+      const map = this.#screenMapper();
+      const point = [0, 0];
+      const mapVertices = vertices => {
+        const out = new Float32Array(vertices.length);
+        for (let i = 0; i + 1 < vertices.length; i += 2) {
+          map(vertices[i], vertices[i + 1], point);
+          out[i] = point[0];
+          out[i + 1] = point[1];
+        }
+        return out;
+      };
+      const quad = (minX, minY, maxX, maxY) =>
+        mapVertices(new Float32Array([minX, minY, maxX, minY, maxX, maxY, minX, maxY]));
+      const result = [];
+      for (const [name, area] of Object.entries(internalModel.hitAreas ?? {})) {
+        let index = area?.index ?? -1;
+        if (index < 0 && area?.id) index = internalModel.getDrawableIndex?.(area.id) ?? -1;
+        const vertices = index >= 0 ? internalModel.getDrawableVertices(index) : null;
+        if (!vertices || vertices.length < 6) continue;
+        result.push({ name, polygon: mapVertices(vertices) });
       }
-      return out;
-    };
-    const quad = (minX, minY, maxX, maxY) =>
-      mapVertices(new Float32Array([minX, minY, maxX, minY, maxX, maxY, minX, maxY]));
-    const result = [];
-    for (const [name, area] of Object.entries(internalModel.hitAreas ?? {})) {
-      let index = area?.index ?? -1;
-      if (index < 0 && area?.id) index = internalModel.getDrawableIndex?.(area.id) ?? -1;
-      const vertices = index >= 0 ? internalModel.getDrawableVertices(index) : null;
-      if (!vertices || vertices.length < 2) continue;
-      if (vertices.length < 6) continue;
-      result.push({ name, polygon: mapVertices(vertices) });
-    }
-    const custom = internalModel.getCustomHitAreas?.();
-    const width = internalModel.originalWidth || internalModel.width;
-    const height = internalModel.originalHeight || internalModel.height;
-    if (custom && width && height) {
-      for (const [name, rect] of Object.entries(custom)) {
-        const left = ((rect.minX + 1) / 2) * width;
-        const right = ((rect.maxX + 1) / 2) * width;
-        const top = ((1 - rect.maxY) / 2) * height;
-        const bottom = ((1 - rect.minY) / 2) * height;
-        result.push({ name, polygon: quad(left, top, right, bottom) });
+      const custom = internalModel.getCustomHitAreas?.();
+      const width = internalModel.originalWidth || internalModel.width;
+      const height = internalModel.originalHeight || internalModel.height;
+      if (custom && width && height) {
+        for (const [name, rect] of Object.entries(custom)) {
+          const left = ((rect.minX + 1) / 2) * width;
+          const right = ((rect.maxX + 1) / 2) * width;
+          const top = ((1 - rect.maxY) / 2) * height;
+          const bottom = ((1 - rect.minY) / 2) * height;
+          result.push({ name, polygon: quad(left, top, right, bottom) });
+        }
       }
-    }
-    if (result.length > 0) return result;
+      if (result.length > 0) return result;
 
-    const definitions = internalModel.motionManager?.definitions || {};
-    for (let i = 0; i < this.#drawableIds.length; i++) {
-      const name = this.#drawableIds[i];
-      if (!name || this.#getDrawableOpacity(i) <= VISIBLE_OPACITY || this.#findHitMotions(name, definitions).length === 0) continue;
-      const vertices = internalModel.getDrawableVertices(i);
-      if (vertices?.length >= 6) result.push({ name, polygon: mapVertices(vertices) });
-    }
-    if (result.length > 0) return result;
+      for (let i = 0; i < this.#drawableIds.length; i++) {
+        const name = this.#drawableIds[i];
+        if (!name || this.#getDrawableOpacity(i) <= VISIBLE_OPACITY || !script || script.findAnimations(name, 'named-drawable').length === 0) continue;
+        const vertices = internalModel.getDrawableVertices(i);
+        if (vertices?.length >= 6) result.push({ name, polygon: mapVertices(vertices) });
+      }
+      if (result.length > 0) return result;
 
-    const bounds = this.#model.getBounds();
-    const canvasRect = this.#canvas.getBoundingClientRect();
-    if (!(bounds.width > 0) || !(bounds.height > 0)) return result;
-    const left = bounds.x - canvasRect.left;
-    const top = bounds.y - canvasRect.top;
-    const right = left + bounds.width;
-    const bottom = top + bounds.height;
-    const rows = [
-      { name: 'Head zone', zone: 'head', start: 0, end: 0.38 },
-      { name: 'Body zone', zone: 'body', start: 0.38, end: 0.72 },
-      { name: 'Lower body zone', zone: 'lowerbody', start: 0.72, end: 1 },
-    ];
-    for (const row of rows) {
-      if (this.#findHitMotions(row.zone, definitions).length === 0) continue;
-      const topY = top + bounds.height * row.start;
-      const bottomY = top + bounds.height * row.end;
-      result.push({
-        name: row.name,
-        polygon: new Float32Array([left, topY, right, topY, right, bottomY, left, bottomY]),
-      });
+      const bounds = this.#model.getBounds();
+      const canvasRect = this.#canvas.getBoundingClientRect();
+      if (!(bounds.width > 0) || !(bounds.height > 0) || !script?.zones?.length) return result;
+      const left = bounds.x - canvasRect.left;
+      const top = bounds.y - canvasRect.top;
+      const right = left + bounds.width;
+      for (const zone of script.zones) {
+        const topY = top + bounds.height * zone.start;
+        const bottomY = top + bounds.height * zone.end;
+        result.push({
+          name: zone.name,
+          polygon: new Float32Array([left, topY, right, topY, right, bottomY, left, bottomY]),
+        });
+      }
+      return result;
+    } catch (err) {
+      logError('Live2DRenderer', 'getHitAreas', err, {}, { dedupeMs: 3000 });
+      return [];
     }
-    return result;
   }
 
   setTargetValue(id, value) {

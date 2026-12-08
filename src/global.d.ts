@@ -4,6 +4,7 @@ declare global {
     __TAURI_INTERNALS__?: any;
     __APP_STATE__?: any;
     __GET_RENDERER__?: any;
+    __SPIVE2D_ERROR_LOG__?: any;
     spine?: any;
     spineLib?: any;
     PIXI?: any;
